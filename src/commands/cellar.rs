@@ -498,7 +498,8 @@ fn external_caskroom_path(config: &CellarConfig) -> PathBuf {
 ///
 /// Never pass `--delete`: the external drive is the only copy of trimmed kegs.
 fn rsync_stash_args(src_dir: &Path, dst_dir: &Path, dry_run: bool) -> Vec<String> {
-    let mut args = vec!["-a".to_string(), "--info=progress2".to_string()];
+    // `--progress` (not `--info=progress2`) so macOS openrsync works too.
+    let mut args = vec!["-a".to_string(), "--progress".to_string()];
     if dry_run {
         args.push("--dry-run".to_string());
     }
@@ -607,7 +608,7 @@ fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<()> {
 
     std::fs::create_dir_all(&dst_keg)?;
 
-    let status = runner::run("rsync", &["-a", "--info=progress2", &src, &dst])?;
+    let status = runner::run("rsync", &["-a", "--progress", &src, &dst])?;
     if !status.success() {
         bail!("rsync failed restoring {pkg}");
     }
@@ -786,6 +787,8 @@ local = ["git", "neovim", "ripgrep"]
             );
             assert_eq!(args[args.len() - 2..], ["/src/", "/dst/"]);
             assert_eq!(args.iter().any(|a| a == "--dry-run"), dry_run);
+            // macOS /usr/bin/rsync (openrsync) rejects --info=...
+            assert!(!args.iter().any(|a| a.starts_with("--info")));
         }
     }
 
