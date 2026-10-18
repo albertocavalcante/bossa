@@ -4,7 +4,7 @@
 //! only, never deleting), then trims non-essential packages locally to save internal SSD space.
 //! Packages can be restored on demand.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -129,22 +129,44 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
 
     let config = load_validated_config()?;
 
-    let external = external_cellar_path(&config);
-    let ext_kegs: BTreeSet<String> = list_kegs(&external).into_iter().collect();
+    trim_at(
+        Path::new(LOCAL_CELLAR),
+        &external_cellar_path(&config),
+        dry_run,
+        || resolve_keep_set(&config),
+        &mut |pkg| {
+            let _ = runner::run("brew", &["unlink", pkg]);
+        },
+    )
+}
+
+/// Remove non-essential kegs from `local_cellar`, but only those whose every
+/// version directory is present in `external_cellar`.
+///
+/// `keep_set` and `unlink` are injected so tests can run against temp dirs
+/// without calling `brew`.
+fn trim_at(
+    local_cellar: &Path,
+    external_cellar: &Path,
+    dry_run: bool,
+    keep_set: impl FnOnce() -> Result<BTreeSet<String>>,
+    unlink: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let ext_kegs = list_kegs(external_cellar);
     if ext_kegs.is_empty() {
         bail!(
             "External cellar is empty at {}. Run 'bossa cellar stash' first.",
-            external.display()
+            external_cellar.display()
         );
     }
 
-    let local_kegs = list_kegs(Path::new(LOCAL_CELLAR));
+    let local_kegs = list_kegs(local_cellar);
     if local_kegs.is_empty() {
         ui::info("No local kegs found — nothing to trim");
         return Ok(());
     }
 
-    let keep_set = resolve_keep_set(&config)?;
+    let keep_set = keep_set().context("Cannot determine packages to keep — aborting trim")?;
 
     let candidates: Vec<&String> = local_kegs
         .iter()
@@ -156,21 +178,9 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Safety: verify every candidate exists in external cellar
-    let missing: Vec<&str> = candidates
-        .iter()
-        .filter(|pkg| !ext_kegs.contains(pkg.as_str()))
-        .map(|pkg| pkg.as_str())
-        .collect();
-
-    if !missing.is_empty() {
-        bail!(
-            "These packages are not in external cellar (run stash first): {}",
-            missing.join(", ")
-        );
-    }
-
     let mut total_reclaimed: u64 = 0;
+    let mut trimmed = 0usize;
+    let mut skipped = 0usize;
 
     println!(
         "  {} packages to trim (keeping {} essential)\n",
@@ -179,7 +189,19 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
     );
 
     for pkg in &candidates {
-        let keg_path = Path::new(LOCAL_CELLAR).join(pkg);
+        // Safety: every local version must already be on the external drive,
+        // otherwise removing the keg would delete the only copy.
+        let missing = versions_missing_externally(local_cellar, external_cellar, pkg);
+        if !missing.is_empty() {
+            ui::warn(&format!(
+                "Skipping {pkg}: version(s) {} not in external cellar (run 'bossa cellar stash' first)",
+                missing.join(", ")
+            ));
+            skipped += 1;
+            continue;
+        }
+
+        let keg_path = local_cellar.join(pkg);
         let size = runner::dir_size(&keg_path).unwrap_or(0);
 
         if dry_run {
@@ -190,7 +212,7 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
                 ui::format_size(size)
             );
         } else {
-            let _ = runner::run("brew", &["unlink", pkg]);
+            unlink(pkg);
             std::fs::remove_dir_all(&keg_path)?;
             println!(
                 "  {} Trimmed {} ({})",
@@ -199,10 +221,16 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
                 ui::format_size(size)
             );
         }
+        trimmed += 1;
         total_reclaimed += size;
     }
 
     println!();
+    if skipped > 0 {
+        ui::warn(&format!(
+            "Skipped {skipped} package(s) not fully stashed to the external drive"
+        ));
+    }
     if dry_run {
         println!(
             "  Would reclaim {}",
@@ -211,13 +239,26 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
         ui::warn("Dry run — no changes made");
     } else {
         ui::success(&format!(
-            "Trimmed {} packages, reclaimed {}",
-            candidates.len(),
+            "Trimmed {trimmed} packages, reclaimed {}",
             ui::format_size(total_reclaimed)
         ));
     }
 
     Ok(())
+}
+
+/// Version directories of `pkg` that exist locally but not in the external
+/// keg (e.g. local `ffmpeg/7.1` when the external drive only has `ffmpeg/7.0`).
+fn versions_missing_externally(
+    local_cellar: &Path,
+    external_cellar: &Path,
+    pkg: &str,
+) -> Vec<String> {
+    let external_keg = external_cellar.join(pkg);
+    list_kegs(&local_cellar.join(pkg))
+        .into_iter()
+        .filter(|version| !external_keg.join(version).is_dir())
+        .collect()
 }
 
 fn restore(_ctx: &AppContext, pkg: &str) -> Result<()> {
@@ -303,7 +344,10 @@ fn status(_ctx: &AppContext) -> Result<()> {
     let local_only: BTreeSet<&String> = local_kegs.difference(&ext_kegs).collect();
     let ext_only: BTreeSet<&String> = ext_kegs.difference(&local_kegs).collect();
 
-    let keep_set = resolve_keep_set(&config).unwrap_or_default();
+    let keep_set = resolve_keep_set(&config).unwrap_or_else(|e| {
+        ui::warn(&format!("{e:#}"));
+        BTreeSet::new()
+    });
 
     let local_size = runner::dir_size(Path::new(LOCAL_CELLAR)).unwrap_or(0);
     let ext_size = runner::dir_size(&external).unwrap_or(0);
@@ -538,16 +582,30 @@ fn list_kegs(cellar: &Path) -> Vec<String> {
 
 /// Resolve the full keep-local set: user list + transitive deps of each.
 fn resolve_keep_set(config: &CellarConfig) -> Result<BTreeSet<String>> {
+    resolve_keep_set_with(&config.local, |pkg| {
+        runner::run_capture("brew", &["deps", "--installed", pkg])
+    })
+}
+
+/// Build the keep set from `local` using `deps_of` to list each entry's deps.
+///
+/// A failure to resolve deps is an error: an incomplete keep set would let
+/// trim remove dependencies of essential packages.
+fn resolve_keep_set_with(
+    local: &[String],
+    deps_of: impl Fn(&str) -> Result<String>,
+) -> Result<BTreeSet<String>> {
     let mut keep = BTreeSet::new();
 
-    for pkg in &config.local {
+    for pkg in local {
         keep.insert(pkg.clone());
-        if let Ok(deps) = runner::run_capture("brew", &["deps", "--installed", pkg]) {
-            for line in deps.lines() {
-                let dep = line.trim();
-                if !dep.is_empty() {
-                    keep.insert(dep.to_string());
-                }
+        let deps = deps_of(pkg).with_context(|| {
+            format!("Failed to resolve dependencies of keep-list package {pkg}")
+        })?;
+        for line in deps.lines() {
+            let dep = line.trim();
+            if !dep.is_empty() {
+                keep.insert(dep.to_string());
             }
         }
     }
@@ -886,5 +944,142 @@ local = ["git", "neovim", "ripgrep"]
             std::fs::read_to_string(ext.join("jq/1.7/jq")).unwrap(),
             "binary"
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // trim
+    // ------------------------------------------------------------------------
+
+    /// Run `trim_at` with a fixed keep set, returning the packages unlinked.
+    fn run_trim(
+        local: &Path,
+        ext: &Path,
+        dry_run: bool,
+        keep: &[&str],
+    ) -> (Result<()>, Vec<String>) {
+        let keep: BTreeSet<String> = keep.iter().map(|s| (*s).to_string()).collect();
+        let mut unlinked = Vec::new();
+        let result = trim_at(local, ext, dry_run, || Ok(keep), &mut |pkg| {
+            unlinked.push(pkg.to_string());
+        });
+        (result, unlinked)
+    }
+
+    #[test]
+    fn test_trim_skips_keg_with_version_missing_externally() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        // External drive only has the old version (stale stash after upgrade).
+        make_kegs(&local, &[("ffmpeg", "7.1")]);
+        make_kegs(&ext, &[("ffmpeg", "7.0")]);
+
+        let (result, unlinked) = run_trim(&local, &ext, false, &[]);
+
+        result.unwrap();
+        assert!(local.join("ffmpeg/7.1").is_dir(), "only copy must survive");
+        assert!(unlinked.is_empty());
+    }
+
+    #[test]
+    fn test_trim_skips_keg_missing_externally() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("ffmpeg", "7.1"), ("wget", "1.25")]);
+        make_kegs(&ext, &[("wget", "1.25")]);
+
+        let (result, unlinked) = run_trim(&local, &ext, false, &[]);
+
+        result.unwrap();
+        assert!(local.join("ffmpeg/7.1").is_dir());
+        assert!(!local.join("wget").exists());
+        assert_eq!(unlinked, vec!["wget"]);
+    }
+
+    #[test]
+    fn test_trim_removes_keg_when_all_versions_exist_externally() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(
+            &local,
+            &[("ffmpeg", "7.0"), ("ffmpeg", "7.1"), ("git", "2.47.0")],
+        );
+        make_kegs(
+            &ext,
+            &[
+                ("ffmpeg", "6.1"),
+                ("ffmpeg", "7.0"),
+                ("ffmpeg", "7.1"),
+                ("git", "2.47.0"),
+            ],
+        );
+
+        let (result, unlinked) = run_trim(&local, &ext, false, &["git"]);
+
+        result.unwrap();
+        assert!(!local.join("ffmpeg").exists());
+        assert!(local.join("git/2.47.0").is_dir(), "keep set must survive");
+        assert!(ext.join("ffmpeg/7.1").is_dir());
+        assert_eq!(unlinked, vec!["ffmpeg"]);
+    }
+
+    #[test]
+    fn test_trim_dry_run_removes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("ffmpeg", "7.1")]);
+        make_kegs(&ext, &[("ffmpeg", "7.1")]);
+
+        let (result, unlinked) = run_trim(&local, &ext, true, &[]);
+
+        result.unwrap();
+        assert!(local.join("ffmpeg/7.1").is_dir());
+        assert!(unlinked.is_empty());
+    }
+
+    #[test]
+    fn test_trim_aborts_when_keep_set_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("pcre2", "10.44")]);
+        make_kegs(&ext, &[("pcre2", "10.44")]);
+
+        let mut unlinked = Vec::new();
+        let result = trim_at(
+            &local,
+            &ext,
+            false,
+            || resolve_keep_set_with(&["git".to_string()], |_| bail!("brew not found")),
+            &mut |pkg| unlinked.push(pkg.to_string()),
+        );
+
+        assert!(result.is_err());
+        assert!(local.join("pcre2/10.44").is_dir());
+        assert!(unlinked.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_keep_set_with_includes_deps() {
+        let keep = resolve_keep_set_with(&["git".to_string()], |pkg| {
+            assert_eq!(pkg, "git");
+            Ok("gettext\npcre2\n\n".to_string())
+        })
+        .unwrap();
+        let expected: BTreeSet<String> = ["gettext", "git", "pcre2"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(keep, expected);
+    }
+
+    #[test]
+    fn test_resolve_keep_set_with_propagates_deps_failure() {
+        let err =
+            resolve_keep_set_with(&["git".to_string()], |_| bail!("No such keg")).unwrap_err();
+        assert!(format!("{err:#}").contains("git"), "{err:#}");
     }
 }
