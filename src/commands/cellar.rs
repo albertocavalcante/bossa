@@ -134,22 +134,26 @@ fn trim(_ctx: &AppContext, dry_run: bool) -> Result<()> {
         &external_cellar_path(&config),
         dry_run,
         || resolve_keep_set(&config),
+        &mut run_rsync_capture,
         &mut |pkg| {
             let _ = runner::run("brew", &["unlink", pkg]);
         },
     )
 }
 
-/// Remove non-essential kegs from `local_cellar`, but only those whose every
-/// version directory is present in `external_cellar`.
+/// Remove non-essential kegs from `local_cellar`, but only those whose
+/// external copy in `external_cellar` is verified complete (see
+/// [`external_copy_problem`]).
 ///
-/// `keep_set` and `unlink` are injected so tests can run against temp dirs
-/// without calling `brew`.
+/// `keep_set`, `verify` (an rsync dry-run returning its itemized output) and
+/// `unlink` are injected so tests can run against temp dirs without calling
+/// `brew` or `rsync`.
 fn trim_at(
     local_cellar: &Path,
     external_cellar: &Path,
     dry_run: bool,
     keep_set: impl FnOnce() -> Result<BTreeSet<String>>,
+    verify: &mut dyn FnMut(&[String]) -> Result<String>,
     unlink: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let ext_kegs = list_kegs(external_cellar);
@@ -189,13 +193,11 @@ fn trim_at(
     );
 
     for pkg in &candidates {
-        // Safety: every local version must already be on the external drive,
-        // otherwise removing the keg would delete the only copy.
-        let missing = versions_missing_externally(local_cellar, external_cellar, pkg);
-        if !missing.is_empty() {
+        // Safety: the external copy must be complete, otherwise removing the
+        // keg would delete the only full copy.
+        if let Some(problem) = external_copy_problem(local_cellar, external_cellar, pkg, verify) {
             ui::warn(&format!(
-                "Skipping {pkg}: version(s) {} not in external cellar (run 'bossa cellar stash' first)",
-                missing.join(", ")
+                "Skipping {pkg}: {problem} (re-run 'bossa cellar stash' and make sure it succeeds)"
             ));
             skipped += 1;
             continue;
@@ -228,7 +230,7 @@ fn trim_at(
     println!();
     if skipped > 0 {
         ui::warn(&format!(
-            "Skipped {skipped} package(s) not fully stashed to the external drive"
+            "Skipped {skipped} package(s) whose external copy could not be verified complete"
         ));
     }
     if dry_run {
@@ -245,6 +247,51 @@ fn trim_at(
     }
 
     Ok(())
+}
+
+/// Why the external copy of `pkg` is not a safe replacement for the local
+/// keg, or `None` if it is.
+///
+/// Every local version directory must exist externally, and an rsync dry run
+/// from the local keg to the external one (via `verify`, which returns rsync's
+/// itemized output) must report nothing to transfer. This catches partial
+/// stashes and symlinks that could not be created (e.g. on exFAT). Any
+/// verification error counts as "not verified".
+fn external_copy_problem(
+    local_cellar: &Path,
+    external_cellar: &Path,
+    pkg: &str,
+    verify: &mut dyn FnMut(&[String]) -> Result<String>,
+) -> Option<String> {
+    let missing = versions_missing_externally(local_cellar, external_cellar, pkg);
+    if !missing.is_empty() {
+        return Some(format!(
+            "version(s) {} not in external cellar",
+            missing.join(", ")
+        ));
+    }
+
+    let args = rsync_verify_args(&local_cellar.join(pkg), &external_cellar.join(pkg));
+    let output = match verify(&args) {
+        Ok(output) => output,
+        Err(e) => return Some(format!("could not verify external copy: {e:#}")),
+    };
+
+    let diffs: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if diffs.is_empty() {
+        return None;
+    }
+    let shown = diffs.len().min(3);
+    let more = if diffs.len() > shown { ", ..." } else { "" };
+    Some(format!(
+        "external copy is incomplete ({} difference(s): {}{more})",
+        diffs.len(),
+        diffs[..shown].join(", ")
+    ))
 }
 
 /// Version directories of `pkg` that exist locally but not in the external
@@ -462,9 +509,18 @@ fn demote(_ctx: &AppContext, pkg: &str) -> Result<()> {
         let external = external_cellar_path(&config.cellar);
         let local_path = Path::new(LOCAL_CELLAR).join(pkg);
         if local_path.exists() && external.join(pkg).exists() {
-            let _ = runner::run("brew", &["unlink", pkg]);
-            std::fs::remove_dir_all(&local_path)?;
-            ui::success(&format!("Trimmed {pkg} from local Cellar"));
+            if let Some(problem) = external_copy_problem(
+                Path::new(LOCAL_CELLAR),
+                &external,
+                pkg,
+                &mut run_rsync_capture,
+            ) {
+                ui::warn(&format!("Not trimming {pkg} locally: {problem}"));
+            } else {
+                let _ = runner::run("brew", &["unlink", pkg]);
+                std::fs::remove_dir_all(&local_path)?;
+                ui::success(&format!("Trimmed {pkg} from local Cellar"));
+            }
         }
     }
 
@@ -556,7 +612,35 @@ fn rsync_stash(
     rsync(&args)
 }
 
-/// Run the real `rsync` binary with `args`.
+/// Build the rsync arguments for a read-only check that `external_keg`
+/// already contains everything in `local_keg`.
+///
+/// A dry run with `--itemize-changes` prints one line per item it would
+/// transfer, so empty output means the external copy is complete. `-a` is
+/// deliberately not used: exFAT cannot store Unix permissions, so `-p` would
+/// flag every file. Instead every file, directory and symlink (`--links`)
+/// must exist with the same size. Never `--delete`.
+fn rsync_verify_args(local_keg: &Path, external_keg: &Path) -> Vec<String> {
+    vec![
+        "--dry-run".to_string(),
+        "--recursive".to_string(),
+        "--links".to_string(),
+        "--size-only".to_string(),
+        "--itemize-changes".to_string(),
+        format!("{}/", local_keg.display()),
+        format!("{}/", external_keg.display()),
+    ]
+}
+
+/// Run the real `rsync` binary with `args`, returning its stdout. A non-zero
+/// exit status is an error.
+fn run_rsync_capture(args: &[String]) -> Result<String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    runner::run_capture("rsync", &args)
+}
+
+/// Run the real `rsync` binary with `args`. A non-zero exit status (e.g. 23,
+/// partial transfer) is an error, so a failed stash is never reported as done.
 fn run_rsync(args: &[String]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let status = runner::run("rsync", &args)?;
@@ -600,7 +684,11 @@ fn resolve_keep_set_with(
     for pkg in local {
         keep.insert(pkg.clone());
         let deps = deps_of(pkg).with_context(|| {
-            format!("Failed to resolve dependencies of keep-list package {pkg}")
+            format!(
+                "Failed to resolve dependencies of keep-list entry '{pkg}'. \
+                 Fix or remove '{pkg}' from [cellar] local in config.toml \
+                 (is it misspelled or no longer installed?)"
+            )
         })?;
         for line in deps.lines() {
             let dep = line.trim();
@@ -909,6 +997,32 @@ local = ["git", "neovim", "ripgrep"]
     }
 
     #[test]
+    fn test_stash_to_propagates_rsync_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let caskroom = tmp.path().join("local/Caskroom");
+        make_kegs(&local, &[("git", "2.47.0")]);
+        std::fs::create_dir_all(&caskroom).unwrap();
+
+        let mut calls = 0;
+        let err = stash_to(
+            &local,
+            &caskroom,
+            &tmp.path().join("ext/Cellar"),
+            &tmp.path().join("ext/Caskroom"),
+            false,
+            &mut |_| {
+                calls += 1;
+                bail!("rsync failed with exit code 23")
+            },
+        )
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("exit code 23"), "{err:#}");
+        assert_eq!(calls, 1, "must stop after the failed Cellar rsync");
+    }
+
+    #[test]
     fn test_stash_to_allows_empty_local_with_empty_external() {
         let tmp = tempfile::TempDir::new().unwrap();
         let local = tmp.path().join("local/Cellar");
@@ -950,19 +1064,149 @@ local = ["git", "neovim", "ripgrep"]
     // trim
     // ------------------------------------------------------------------------
 
-    /// Run `trim_at` with a fixed keep set, returning the packages unlinked.
+    /// Run `trim_at` with a fixed keep set and a verifier that always reports
+    /// a clean match, returning the packages unlinked.
     fn run_trim(
         local: &Path,
         ext: &Path,
         dry_run: bool,
         keep: &[&str],
     ) -> (Result<()>, Vec<String>) {
+        run_trim_verified(local, ext, dry_run, keep, &mut |_| Ok(String::new()))
+    }
+
+    /// Run `trim_at` with a fixed keep set and the given fake rsync verifier.
+    fn run_trim_verified(
+        local: &Path,
+        ext: &Path,
+        dry_run: bool,
+        keep: &[&str],
+        verify: &mut dyn FnMut(&[String]) -> Result<String>,
+    ) -> (Result<()>, Vec<String>) {
         let keep: BTreeSet<String> = keep.iter().map(|s| (*s).to_string()).collect();
         let mut unlinked = Vec::new();
-        let result = trim_at(local, ext, dry_run, || Ok(keep), &mut |pkg| {
+        let result = trim_at(local, ext, dry_run, || Ok(keep), verify, &mut |pkg| {
             unlinked.push(pkg.to_string());
         });
         (result, unlinked)
+    }
+
+    #[test]
+    fn test_rsync_verify_args_is_dry_run_without_delete() {
+        let args = rsync_verify_args(
+            Path::new("/local/Cellar/ffmpeg"),
+            Path::new("/ext/Cellar/ffmpeg"),
+        );
+        assert!(
+            args.iter().any(|a| a == "--dry-run" || a == "-n"),
+            "verification must never write, got {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--itemize-changes"));
+        assert!(
+            args.iter().any(|a| a == "--links"),
+            "symlinks must be compared"
+        );
+        assert!(!args.iter().any(|a| a.starts_with("--delete")));
+        assert!(!args.iter().any(|a| a.starts_with("--info")));
+        assert_eq!(
+            args[args.len() - 2..],
+            ["/local/Cellar/ffmpeg/", "/ext/Cellar/ffmpeg/"]
+        );
+    }
+
+    #[test]
+    fn test_trim_skips_keg_when_verifier_reports_differences() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        // Every version dir exists externally, but symlinks are missing
+        // (e.g. rsync could not create them on exFAT).
+        make_kegs(&local, &[("ffmpeg", "7.1"), ("wget", "1.25")]);
+        make_kegs(&ext, &[("ffmpeg", "7.1"), ("wget", "1.25")]);
+
+        let mut verified: Vec<Vec<String>> = Vec::new();
+        let (result, unlinked) = run_trim_verified(&local, &ext, false, &[], &mut |args| {
+            verified.push(args.to_vec());
+            if args.iter().any(|a| a.ends_with("/ffmpeg/")) {
+                Ok("cL+++++++ 7.1/lib/libavcodec.dylib -> libavcodec.61.dylib\n".to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+
+        result.unwrap();
+        assert!(
+            local.join("ffmpeg/7.1").is_dir(),
+            "incomplete copy: keep local"
+        );
+        assert!(!local.join("wget").exists());
+        assert_eq!(unlinked, vec!["wget"]);
+        assert_eq!(verified.len(), 2);
+        assert_eq!(
+            verified[0][verified[0].len() - 2..],
+            [
+                format!("{}/", local.join("ffmpeg").display()),
+                format!("{}/", ext.join("ffmpeg").display())
+            ]
+        );
+    }
+
+    #[test]
+    fn test_trim_removes_keg_when_verifier_reports_clean() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("ffmpeg", "7.1")]);
+        make_kegs(&ext, &[("ffmpeg", "7.1")]);
+
+        let mut calls = 0;
+        let (result, unlinked) = run_trim_verified(&local, &ext, false, &[], &mut |_| {
+            calls += 1;
+            Ok("\n".to_string())
+        });
+
+        result.unwrap();
+        assert_eq!(calls, 1);
+        assert!(!local.join("ffmpeg").exists());
+        assert!(ext.join("ffmpeg/7.1").is_dir());
+        assert_eq!(unlinked, vec!["ffmpeg"]);
+    }
+
+    #[test]
+    fn test_trim_skips_keg_when_verifier_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("ffmpeg", "7.1")]);
+        make_kegs(&ext, &[("ffmpeg", "7.1")]);
+
+        let (result, unlinked) = run_trim_verified(&local, &ext, false, &[], &mut |_| {
+            bail!("Command failed: rsync error: some files/attrs were not transferred (code 23)")
+        });
+
+        result.unwrap();
+        assert!(local.join("ffmpeg/7.1").is_dir(), "unverified: keep local");
+        assert!(unlinked.is_empty());
+    }
+
+    #[test]
+    fn test_trim_dry_run_skips_unverified_keg() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("ffmpeg", "7.1")]);
+        make_kegs(&ext, &[("ffmpeg", "7.1")]);
+
+        let mut calls = 0;
+        let (result, unlinked) = run_trim_verified(&local, &ext, true, &[], &mut |_| {
+            calls += 1;
+            Ok(">f+++++++ 7.1/bin/ffmpeg\n".to_string())
+        });
+
+        result.unwrap();
+        assert_eq!(calls, 1, "dry run must verify too");
+        assert!(local.join("ffmpeg/7.1").is_dir());
+        assert!(unlinked.is_empty());
     }
 
     #[test]
@@ -1054,6 +1298,7 @@ local = ["git", "neovim", "ripgrep"]
             &ext,
             false,
             || resolve_keep_set_with(&["git".to_string()], |_| bail!("brew not found")),
+            &mut |_| Ok(String::new()),
             &mut |pkg| unlinked.push(pkg.to_string()),
         );
 
@@ -1081,5 +1326,22 @@ local = ["git", "neovim", "ripgrep"]
         let err =
             resolve_keep_set_with(&["git".to_string()], |_| bail!("No such keg")).unwrap_err();
         assert!(format!("{err:#}").contains("git"), "{err:#}");
+    }
+
+    #[test]
+    fn test_resolve_keep_set_with_error_names_entry_and_suggests_fix() {
+        let err = resolve_keep_set_with(&["git".to_string(), "nosuchpkg".to_string()], |pkg| {
+            if pkg == "nosuchpkg" {
+                bail!("No such keg: /opt/homebrew/Cellar/nosuchpkg")
+            }
+            Ok(String::new())
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("'nosuchpkg'"), "{msg}");
+        assert!(!msg.contains("'git'"), "{msg}");
+        assert!(msg.contains("[cellar] local"), "{msg}");
+        assert!(msg.contains("remove"), "{msg}");
+        assert!(msg.contains("No such keg"), "underlying error kept: {msg}");
     }
 }
