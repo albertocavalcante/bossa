@@ -72,27 +72,71 @@ fn stash(_ctx: &AppContext, dry_run: bool) -> Result<()> {
 
     let config = load_validated_config()?;
 
-    if !Path::new(LOCAL_CELLAR).exists() {
-        bail!("Local Cellar not found at {LOCAL_CELLAR}");
-    }
-
-    let external = external_cellar_path(&config);
-    std::fs::create_dir_all(&external)?;
-
-    rsync_mirror(LOCAL_CELLAR, &external, dry_run)?;
-
-    // Also stash Caskroom metadata
-    if Path::new(LOCAL_CASKROOM).exists() {
-        let caskroom_ext = external_caskroom_path(&config);
-        std::fs::create_dir_all(&caskroom_ext)?;
-        println!();
-        rsync_mirror(LOCAL_CASKROOM, &caskroom_ext, dry_run)?;
-    }
+    stash_to(
+        Path::new(LOCAL_CELLAR),
+        Path::new(LOCAL_CASKROOM),
+        &external_cellar_path(&config),
+        &external_caskroom_path(&config),
+        dry_run,
+        &mut run_rsync,
+    )?;
 
     if dry_run {
         ui::warn("Dry run — no changes made");
     } else {
         ui::success("Cellar stashed to external drive");
+    }
+    Ok(())
+}
+
+/// Copy the local Cellar (and Caskroom, if present) to the external drive.
+///
+/// The copy is additive: nothing is ever deleted from the external side, so
+/// kegs that `trim` removed locally survive the next stash. `rsync` is
+/// injected so tests can run against temp dirs without spawning it.
+fn stash_to(
+    local_cellar: &Path,
+    local_caskroom: &Path,
+    external_cellar: &Path,
+    external_caskroom: &Path,
+    dry_run: bool,
+    rsync: &mut dyn FnMut(&[String]) -> Result<()>,
+) -> Result<()> {
+    if !local_cellar.exists() {
+        bail!("Local Cellar not found at {}", local_cellar.display());
+    }
+
+    ensure_safe_to_stash(local_cellar, external_cellar)?;
+
+    if !dry_run {
+        std::fs::create_dir_all(external_cellar)?;
+    }
+
+    rsync_stash(local_cellar, external_cellar, dry_run, rsync)?;
+
+    // Also stash Caskroom metadata
+    if local_caskroom.exists() {
+        if !dry_run {
+            std::fs::create_dir_all(external_caskroom)?;
+        }
+        println!();
+        rsync_stash(local_caskroom, external_caskroom, dry_run, rsync)?;
+    }
+
+    Ok(())
+}
+
+/// Refuse to stash when the local Cellar is empty but the external one is
+/// not: that usually means the wrong Cellar or a fresh machine, and there is
+/// nothing useful to copy.
+fn ensure_safe_to_stash(local_cellar: &Path, external_cellar: &Path) -> Result<()> {
+    if list_kegs(local_cellar).is_empty() && !list_kegs(external_cellar).is_empty() {
+        bail!(
+            "Local Cellar at {} is empty but external cellar at {} is not.\n\
+             Refusing to stash. Use 'bossa cellar restore --all' to restore packages instead.",
+            local_cellar.display(),
+            external_cellar.display()
+        );
     }
     Ok(())
 }
@@ -450,23 +494,43 @@ fn external_caskroom_path(config: &CellarConfig) -> PathBuf {
     PathBuf::from(&config.path).join("Caskroom")
 }
 
-/// Run rsync as an exact mirror (`-a --delete`) from `src_dir` to `dst_dir`.
-fn rsync_mirror(src_dir: &str, dst_dir: &Path, dry_run: bool) -> Result<()> {
-    let src = format!("{src_dir}/");
-    let dst = format!("{}/", dst_dir.display());
-
-    let mut args = vec!["-a", "--delete", "--info=progress2"];
+/// Build the rsync arguments for an additive copy from `src_dir` to `dst_dir`.
+///
+/// Never pass `--delete`: the external drive is the only copy of trimmed kegs.
+fn rsync_stash_args(src_dir: &Path, dst_dir: &Path, dry_run: bool) -> Vec<String> {
+    let mut args = vec!["-a".to_string(), "--info=progress2".to_string()];
     if dry_run {
-        args.push("--dry-run");
+        args.push("--dry-run".to_string());
     }
-    args.push(&src);
-    args.push(&dst);
+    args.push(format!("{}/", src_dir.display()));
+    args.push(format!("{}/", dst_dir.display()));
+    args
+}
 
-    println!("  rsync {} → {}", src.dimmed(), dst.dimmed());
+/// Additively copy `src_dir` into `dst_dir` (no `--delete`).
+fn rsync_stash(
+    src_dir: &Path,
+    dst_dir: &Path,
+    dry_run: bool,
+    rsync: &mut dyn FnMut(&[String]) -> Result<()>,
+) -> Result<()> {
+    let args = rsync_stash_args(src_dir, dst_dir, dry_run);
+
+    println!(
+        "  rsync {} → {}",
+        format!("{}/", src_dir.display()).dimmed(),
+        format!("{}/", dst_dir.display()).dimmed()
+    );
     if dry_run {
         println!("  {}", "(dry run)".yellow());
     }
 
+    rsync(&args)
+}
+
+/// Run the real `rsync` binary with `args`.
+fn run_rsync(args: &[String]) -> Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let status = runner::run("rsync", &args)?;
     if !status.success() {
         bail!("rsync failed with exit code {status}");
@@ -699,5 +763,124 @@ local = ["git", "neovim", "ripgrep"]
         let config: CellarConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.path, "/Volumes/T9/homebrew");
         assert_eq!(config.local, vec!["git", "neovim", "ripgrep"]);
+    }
+
+    // ------------------------------------------------------------------------
+    // stash
+    // ------------------------------------------------------------------------
+
+    /// Create `<cellar>/<pkg>/<version>/` for each `(pkg, version)` pair.
+    fn make_kegs(cellar: &Path, kegs: &[(&str, &str)]) {
+        for (pkg, version) in kegs {
+            std::fs::create_dir_all(cellar.join(pkg).join(version)).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_rsync_stash_args_has_no_delete() {
+        for dry_run in [false, true] {
+            let args = rsync_stash_args(Path::new("/src"), Path::new("/dst"), dry_run);
+            assert!(
+                !args.iter().any(|a| a.starts_with("--delete")),
+                "stash must be additive, got {args:?}"
+            );
+            assert_eq!(args[args.len() - 2..], ["/src/", "/dst/"]);
+            assert_eq!(args.iter().any(|a| a == "--dry-run"), dry_run);
+        }
+    }
+
+    #[test]
+    fn test_stash_to_never_passes_delete_and_copies_both_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let caskroom = tmp.path().join("local/Caskroom");
+        let ext = tmp.path().join("ext/Cellar");
+        let ext_cask = tmp.path().join("ext/Caskroom");
+        make_kegs(&local, &[("git", "2.47.0")]);
+        std::fs::create_dir_all(&caskroom).unwrap();
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        stash_to(&local, &caskroom, &ext, &ext_cask, false, &mut |args| {
+            calls.push(args.to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(calls.len(), 2);
+        for args in &calls {
+            assert!(!args.iter().any(|a| a.starts_with("--delete")));
+        }
+        assert!(ext.is_dir());
+        assert!(ext_cask.is_dir());
+    }
+
+    #[test]
+    fn test_stash_to_dry_run_creates_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        make_kegs(&local, &[("git", "2.47.0")]);
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        stash_to(
+            &local,
+            &tmp.path().join("local/Caskroom"),
+            &ext,
+            &tmp.path().join("ext/Caskroom"),
+            true,
+            &mut |args| {
+                calls.push(args.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].iter().any(|a| a == "--dry-run"));
+        assert!(!tmp.path().join("ext").exists());
+    }
+
+    #[test]
+    fn test_stash_to_refuses_when_local_empty_and_external_not() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        std::fs::create_dir_all(&local).unwrap();
+        make_kegs(&ext, &[("ffmpeg", "7.1")]);
+
+        let mut called = false;
+        let err = stash_to(
+            &local,
+            &tmp.path().join("local/Caskroom"),
+            &ext,
+            &tmp.path().join("ext/Caskroom"),
+            false,
+            &mut |_| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("Refusing to stash"), "{err}");
+        assert!(!called, "rsync must not run");
+        assert!(ext.join("ffmpeg/7.1").is_dir());
+    }
+
+    #[test]
+    fn test_stash_to_allows_empty_local_with_empty_external() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        std::fs::create_dir_all(&local).unwrap();
+
+        stash_to(
+            &local,
+            &tmp.path().join("local/Caskroom"),
+            &tmp.path().join("ext/Cellar"),
+            &tmp.path().join("ext/Caskroom"),
+            false,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
     }
 }
