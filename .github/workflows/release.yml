@@ -268,7 +268,6 @@ jobs:
       - name: Generate Eukia App Token
         id: eukia
         uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v2.0.6
-        continue-on-error: true
         with:
           app-id: ${{ vars.EUKIA_APP_ID }}
           private-key: ${{ secrets.EUKIA_APP_PRIVATE_KEY }}
@@ -277,8 +276,6 @@ jobs:
           permission-contents: write
 
       - name: Update Homebrew tap
-        if: steps.eukia.outcome == 'success'
-        continue-on-error: true
         uses: albertocavalcante/actions/update-homebrew-tap@9a91e672159e2d4d806bce6fca6199ec65852947 # main (untagged commit; no version tag)
         with:
           tap-repo: albertocavalcante/homebrew-tap
