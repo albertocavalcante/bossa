@@ -1446,7 +1446,7 @@ fn get_crates_io_latest(crate_name: &str) -> Result<String> {
 
 /// Get latest tag from a git repository
 fn get_git_latest_tag(repo_url: &str) -> Result<String> {
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args(["ls-remote", "--tags", "--sort=-v:refname", repo_url])
         .output()
         .context("Failed to run git ls-remote")?;

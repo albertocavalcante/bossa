@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod engine;
 mod generators;
+mod git;
 mod paths;
 mod progress;
 mod resource;
