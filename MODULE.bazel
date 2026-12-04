@@ -5,6 +5,12 @@ module(name = "bossa")
 # Core dependencies
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "bazel_skylib", version = "1.8.2")
+
+# rules_cc before 0.2.15 misreads an lld warning as the linker name and emits
+# "-fuse-ld=ld64.lld:" when Homebrew lld is installed (bazelbuild/rules_cc#516).
+# Requiring a fixed release also resolves apple_support 2.x, whose Xcode
+# toolchain is selected on macOS instead of the generic Unix autodetection.
+bazel_dep(name = "rules_cc", version = "0.2.28")
 bazel_dep(name = "rules_rust", version = "0.68.1")
 bazel_dep(name = "rules_shell", version = "0.6.1")
 
