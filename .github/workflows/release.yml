@@ -82,9 +82,11 @@ jobs:
       - name: Determine version
         if: steps.check.outputs.exists == 'true'
         id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            VERSION="${{ inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            VERSION="$INPUT_TAG"
           else
             VERSION="${GITHUB_REF#refs/tags/}"
           fi
@@ -167,9 +169,11 @@ jobs:
       - name: Determine version
         if: steps.check.outputs.exists == 'true'
         id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            VERSION="${{ inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            VERSION="$INPUT_TAG"
           else
             VERSION="${GITHUB_REF#refs/tags/}"
           fi
@@ -233,15 +237,16 @@ jobs:
 
       - name: Determine tag
         id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-            echo "version=$(echo '${{ inputs.tag }}' | sed 's/^v//')" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag '${TAG}' is not a version tag like v1.2.3 or v1.2.3-rc.1"
+            exit 1
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         id: notes
@@ -267,6 +272,7 @@ jobs:
 
       - name: Generate Eukia App Token
         id: eukia
+        if: ${{ !contains(steps.tag.outputs.tag, '-') }}
         uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v2.0.6
         with:
           app-id: ${{ vars.EUKIA_APP_ID }}
@@ -276,6 +282,7 @@ jobs:
           permission-contents: write
 
       - name: Update Homebrew tap
+        if: ${{ !contains(steps.tag.outputs.tag, '-') }}
         uses: albertocavalcante/actions/update-homebrew-tap@9a91e672159e2d4d806bce6fca6199ec65852947 # main (untagged commit; no version tag)
         with:
           tap-repo: albertocavalcante/homebrew-tap
