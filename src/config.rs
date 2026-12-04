@@ -298,7 +298,7 @@ pub fn repo_name_from_url(url: &str) -> Option<String> {
 /// Detect default branch for a remote URL
 pub fn detect_default_branch(url: &str) -> String {
     // Try to get remote HEAD
-    if let Ok(output) = std::process::Command::new("git")
+    if let Ok(output) = crate::git::command()
         .args(["ls-remote", "--symref", url, "HEAD"])
         .output()
     {

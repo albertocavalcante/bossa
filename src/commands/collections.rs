@@ -418,7 +418,7 @@ fn pending_marker(
 }
 
 fn verify_checkout(path: &std::path::Path) -> Result<()> {
-    let output = std::process::Command::new("git")
+    let output = crate::git::command()
         .arg("-C")
         .arg(path)
         .args(["rev-parse", "--show-toplevel"])
@@ -556,7 +556,7 @@ fn clone_repo(
     args.push(repo_path_str.clone());
 
     // Run git clone
-    let output = std::process::Command::new(git)
+    let output = crate::git::command_for(git)
         .args(&args)
         .output()
         .context("Failed to execute git clone")?;
@@ -567,7 +567,7 @@ fn clone_repo(
     }
 
     // Configure for exFAT (T9 drive)
-    let _ = std::process::Command::new(git)
+    let _ = crate::git::command_for(git)
         .args([
             "-C",
             repo_path_str.as_str(),
@@ -1117,7 +1117,6 @@ mod tests {
     };
     use crate::schema::{CloneSettings, CollectionRepo};
     use std::fs;
-    use std::process::Command;
     use tempfile::TempDir;
 
     fn clone_fixture(
@@ -1189,7 +1188,7 @@ mod tests {
         let root = temp.path();
         let source = root.join("source.git");
         assert!(
-            Command::new("git")
+            crate::git::command()
                 .args(["init", "--bare", "--quiet"])
                 .arg(&source)
                 .status()
@@ -1328,7 +1327,7 @@ mod tests {
         let root = temp.path();
         let source = root.join("source");
         assert!(
-            Command::new("git")
+            crate::git::command()
                 .args(["init", "--quiet"])
                 .arg(&source)
                 .status()
@@ -1337,7 +1336,7 @@ mod tests {
         );
         fs::write(source.join(".bossa-clone-incomplete"), "legitimate").unwrap();
         assert!(
-            Command::new("git")
+            crate::git::command()
                 .arg("-C")
                 .arg(&source)
                 .args(["add", ".bossa-clone-incomplete"])
@@ -1346,7 +1345,7 @@ mod tests {
                 .success()
         );
         assert!(
-            Command::new("git")
+            crate::git::command()
                 .arg("-C")
                 .arg(&source)
                 .args([
@@ -1383,7 +1382,7 @@ mod tests {
         let root = temp.path();
         let source = root.join("source.git");
         assert!(
-            Command::new("git")
+            crate::git::command()
                 .args(["init", "--bare", "--quiet"])
                 .arg(&source)
                 .status()

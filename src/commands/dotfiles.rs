@@ -525,7 +525,7 @@ fn clone_repo(config: &DotfilesConfig) -> Result<()> {
 
     ui::info(&format!("Cloning {} → {}", config.repo, path.display()));
 
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args(["clone", "--branch", &config.branch, &config.repo])
         .arg(&path)
         .output()
@@ -548,7 +548,7 @@ fn pull_repo(path: &Path, branch: &str) -> Result<PullResult> {
     }
 
     // Fetch first
-    let fetch = Command::new("git")
+    let fetch = crate::git::command()
         .args(["fetch", "origin"])
         .current_dir(path)
         .output()
@@ -566,7 +566,7 @@ fn pull_repo(path: &Path, branch: &str) -> Result<PullResult> {
     }
 
     // Fast-forward pull
-    let pull = Command::new("git")
+    let pull = crate::git::command()
         .args(["pull", "--ff-only", "origin", branch])
         .current_dir(path)
         .output()
@@ -588,7 +588,7 @@ fn check_repo_state(path: &Path) -> Result<RepoState> {
         return Ok(RepoState::NotCloned);
     }
 
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args(["status", "--porcelain"])
         .current_dir(path)
         .output()
@@ -639,7 +639,7 @@ fn init_submodules(
             continue;
         }
 
-        let output = Command::new("git")
+        let output = crate::git::command()
             .args(["submodule", "update", "--init", "--", sub])
             .current_dir(path)
             .output()
@@ -686,7 +686,7 @@ fn init_private(
     }
 
     // Init the submodule
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args(["submodule", "update", "--init", "--", &private.path])
         .current_dir(path)
         .output()
@@ -728,7 +728,7 @@ fn check_gh_auth() -> bool {
 }
 
 fn git_current_branch(path: &Path) -> Option<String> {
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(path)
         .output()
@@ -741,7 +741,7 @@ fn git_current_branch(path: &Path) -> Option<String> {
 }
 
 fn git_remote_url(path: &Path) -> Option<String> {
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args(["remote", "get-url", "origin"])
         .current_dir(path)
         .output()
@@ -754,7 +754,7 @@ fn git_remote_url(path: &Path) -> Option<String> {
 }
 
 fn git_ahead_behind(path: &Path, branch: &str) -> Option<(usize, usize)> {
-    let output = Command::new("git")
+    let output = crate::git::command()
         .args([
             "rev-list",
             "--left-right",

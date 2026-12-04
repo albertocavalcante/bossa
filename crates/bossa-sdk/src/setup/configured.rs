@@ -204,8 +204,20 @@ mod tests {
         fs::create_dir(&home).unwrap();
         fs::create_dir(&mount).unwrap();
         fs::write(mount.join("content"), "fixture").unwrap();
+        // Git hooks export repository-binding variables; inherited, they would
+        // point these fixture commands at the repository running the tests.
+        let local_env = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .unwrap()
+            .stdout;
+        let local_env = String::from_utf8(local_env).unwrap();
         let git = |args: &[&str]| {
-            let result = Command::new("git")
+            let mut command = Command::new("git");
+            for key in local_env.lines() {
+                command.env_remove(key);
+            }
+            let result = command
                 .args(args)
                 .current_dir(&root)
                 .env("HOME", &home)
