@@ -45,7 +45,7 @@ thiserror = "2"
 regex = "1"
 
 # Paths and directories
-dirs = "6"
+dirs = "7"
 
 # Shell expansion
 shellexpand = "3"
