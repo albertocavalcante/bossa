@@ -17,7 +17,7 @@ blake3 = "1"
 rusqlite = { version = "0.35", features = ["bundled"] }
 
 # Filesystem traversal
-walkdir = "2"
+walkdir = "3"
 
 # Date/time
 chrono = "0.4"

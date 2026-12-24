@@ -61,7 +61,7 @@ log = "0.4"
 blake3 = "1"
 
 # Filesystem
-walkdir = "2"
+walkdir = "3"
 
 # HTTP client
 ureq = { version = "3", features = ["json"] }
