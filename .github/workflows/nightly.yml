@@ -110,7 +110,9 @@ jobs:
         id: version
         run: |
           DATE=$(date +%Y%m%d)
-          echo "version=0.0.0~nightly.${DATE}.${{ needs.check-changes.outputs.short_sha }}" >> "$GITHUB_OUTPUT"
+          echo "version=0.0.0~nightly.${DATE}.${NEEDS_CHECK_CHANGES_OUTPUTS_SHORT_SHA}" >> "$GITHUB_OUTPUT"
+        env:
+          NEEDS_CHECK_CHANGES_OUTPUTS_SHORT_SHA: ${{ needs.check-changes.outputs.short_sha }}
 
       - name: Build DEB package
         if: steps.check.outputs.exists == 'true'
@@ -189,7 +191,9 @@ jobs:
         id: version
         run: |
           DATE=$(date +%Y%m%d)
-          echo "release=0.nightly.${DATE}.${{ needs.check-changes.outputs.short_sha }}" >> "$GITHUB_OUTPUT"
+          echo "release=0.nightly.${DATE}.${NEEDS_CHECK_CHANGES_OUTPUTS_SHORT_SHA}" >> "$GITHUB_OUTPUT"
+        env:
+          NEEDS_CHECK_CHANGES_OUTPUTS_SHORT_SHA: ${{ needs.check-changes.outputs.short_sha }}
 
       - name: Build RPM package
         if: steps.check.outputs.exists == 'true'
