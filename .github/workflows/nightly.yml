@@ -224,6 +224,7 @@ jobs:
   release:
     needs: [check-changes, build, package-deb, package-rpm]
     runs-on: ubuntu-24.04
+    environment: eukia
     name: Create Nightly Release
     timeout-minutes: 15
     permissions:

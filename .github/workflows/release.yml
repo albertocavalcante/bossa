@@ -210,6 +210,7 @@ jobs:
   release:
     needs: [build, package-deb, package-rpm]
     runs-on: ubuntu-24.04
+    environment: eukia
     name: Create Release
     timeout-minutes: 15
     permissions:
