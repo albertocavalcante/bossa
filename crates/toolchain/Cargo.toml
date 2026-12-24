@@ -24,7 +24,7 @@ ureq = { version = "3", features = ["json"] }
 zstd = "0.13"
 
 # Paths
-dirs = "6"
+dirs = "7"
 
 # Find executables in PATH
 which = "7"
