@@ -119,51 +119,51 @@ fn apply(essential: bool, dry_run: bool, file: Option<String>) -> Result<()> {
         }
     };
 
-    // Parse Brewfile
-    let pb = progress::spinner("Parsing Brewfile...");
-    let mut brewfile = client
-        .parse_brewfile(&brewfile_path)
-        .context("Failed to parse Brewfile")?;
+    let bundle_path = if essential || dry_run {
+        // Parse only when an inventory or filtered rewrite is required.
+        let pb = progress::spinner("Parsing Brewfile...");
+        let mut brewfile = client
+            .parse_brewfile(&brewfile_path)
+            .context("Failed to parse Brewfile")?;
 
-    // Filter to essential packages if requested
-    if essential {
-        brewfile.packages.retain(|p| {
-            matches!(
-                p.package_type,
-                brewkit::PackageType::Tap | brewkit::PackageType::Brew
-            )
-        });
-    }
-
-    progress::finish_success(&pb, &format!("Found {} packages", brewfile.packages.len()));
-    print_package_summary(&brewfile);
-    println!();
-
-    if dry_run {
-        ui::info("Dry run - showing what would be installed:");
-        println!();
-
-        // Show what would be installed
-        let audit_result = client.audit(&brewfile)?;
-
-        if audit_result.missing.is_empty() {
-            ui::success("All packages are already installed!");
-        } else {
-            ui::warn(&format!(
-                "{} packages would be installed:",
-                audit_result.missing.len()
-            ));
-            println!();
-            for pkg in &audit_result.missing {
-                println!("    {} {}", colored_type(&pkg.package_type), pkg.name);
-            }
+        // Filter to essential packages if requested
+        if essential {
+            brewfile.packages.retain(|p| {
+                matches!(
+                    p.package_type,
+                    brewkit::PackageType::Tap | brewkit::PackageType::Brew
+                )
+            });
         }
 
-        return Ok(());
-    }
+        progress::finish_success(&pb, &format!("Found {} packages", brewfile.packages.len()));
+        print_package_summary(&brewfile);
+        println!();
 
-    // For essential mode, we need to write a temporary Brewfile
-    let bundle_path = if essential {
+        if dry_run {
+            ui::info("Dry run - showing what would be installed:");
+            println!();
+
+            // Show what would be installed
+            let audit_result = client.audit(&brewfile)?;
+
+            if audit_result.missing.is_empty() {
+                ui::success("All packages are already installed!");
+            } else {
+                ui::warn(&format!(
+                    "{} packages would be installed:",
+                    audit_result.missing.len()
+                ));
+                println!();
+                for pkg in &audit_result.missing {
+                    println!("    {} {}", colored_type(&pkg.package_type), pkg.name);
+                }
+            }
+
+            return Ok(());
+        }
+
+        // Essential mode needs a filtered temporary Brewfile.
         let temp_dir = std::env::temp_dir();
         let temp_path = temp_dir.join("bossa_essential_brewfile");
         client.write_brewfile(&brewfile, &temp_path)?;
