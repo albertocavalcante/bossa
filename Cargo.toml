@@ -22,7 +22,7 @@ colored = "3"
 console = "0.16"
 dialoguer = "0.11"
 indicatif = "0.18"
-similar = "2.4"
+similar = "3.3"
 
 # Serialization
 icu_normalizer = { version = "2.1.1", default-features = false, features = ["compiled_data"] }
