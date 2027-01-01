@@ -2599,3 +2599,46 @@ fn configured_sdk_and_cli_share_fixture_selection_and_outcomes() {
             .is_symlink()
     );
 }
+
+#[cfg(unix)]
+const FAKE_PNPM: &str = r#"#!/bin/sh
+set -eu
+root=${HOME%/home}
+case "$1 ${2:-}" in
+"--version ") echo 10.28.0 ;;
+"config get") echo undefined ;;
+"bin -g") echo "$root/global" ;;
+"install -g") : >"$root/global/mytool" ;;
+"remove -g") echo "$3" >"$root/removed"; /bin/rm "$root/global/mytool" ;;
+*) exit 1 ;;
+esac
+"#;
+
+#[test]
+#[cfg(unix)]
+fn pnpm_tool_uninstall_never_touches_another_program_with_the_same_name() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir(root.join("global")).unwrap();
+    fs::write(
+        root.join("config/config.toml"),
+        "[tools.mytool]\nsource='npm'\nnpm_package='mytool-pkg'\n",
+    )
+    .unwrap();
+    fixture.executable("pnpm", FAKE_PNPM);
+    fixture.executable("mytool", "#!/bin/sh\n");
+    std::os::unix::fs::symlink("/usr/bin/which", root.join("bin/which")).unwrap();
+
+    fixture.assert_command(&["tools", "apply", "mytool"], true);
+    fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
+
+    assert!(
+        root.join("bin/mytool").exists(),
+        "unrelated program removed"
+    );
+    assert!(!root.join("global/mytool").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("removed")).unwrap(),
+        "mytool-pkg\n"
+    );
+}
