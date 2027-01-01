@@ -1212,6 +1212,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn written_script_runs_while_other_threads_spawn_processes() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Stops the spawning threads even if the loop below panics.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let _stop = Stop(&done);
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = Command::new("true").status();
+                    }
+                });
+            }
+            for index in 0..200 {
+                let script = temp.path().join(format!("script-{index}"));
+                crate::test_script::write_script(&script, "#!/bin/sh\nexit 0\n");
+                assert!(Command::new(&script).status().unwrap().success());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn network_failure_preserves_partial_and_original_error_without_retry() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();

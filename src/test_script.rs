@@ -24,27 +24,3 @@ pub fn write_script(path: &Path, contents: &str) {
         .unwrap();
     assert!(writer.wait().unwrap().success());
 }
-
-#[test]
-fn written_script_runs_while_other_threads_spawn_processes() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let temp = tempfile::TempDir::new().unwrap();
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    let _ = Command::new("true").status();
-                }
-            });
-        }
-        let failure = (0..500).find_map(|index| {
-            let script = temp.path().join(format!("script-{index}"));
-            write_script(&script, "#!/bin/sh\nexit 0\n");
-            Command::new(&script).status().err()
-        });
-        done.store(true, Ordering::Relaxed);
-        assert!(failure.is_none(), "{failure:?}");
-    });
-}

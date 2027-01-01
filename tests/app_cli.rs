@@ -8,6 +8,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[path = "../src/test_script.rs"]
+mod test_script;
+
 fn fixture_process_capacity() -> std::sync::MutexGuard<'static, ()> {
     static CAPACITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     CAPACITY
