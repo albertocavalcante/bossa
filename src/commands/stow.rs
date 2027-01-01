@@ -419,7 +419,7 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
 
             if !dry_run {
                 // Backup and remove
-                let backup = op.target.with_extension("bak");
+                let backup = crate::paths::backup_path(&op.target);
                 fs::rename(&op.target, &backup).with_context(|| {
                     format!(
                         "Failed to backup {} to {}",

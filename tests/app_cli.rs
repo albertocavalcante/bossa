@@ -2947,3 +2947,96 @@ fn collections_clean_keeps_checkouts_the_config_does_not_list() {
         "uncommitted"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn stow_force_backs_up_files_that_differ_only_by_extension_separately() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let source = root.join("source");
+    fs::create_dir_all(source.join("app")).unwrap();
+    for name in ["settings.json", "settings.toml"] {
+        fs::write(source.join("app").join(name), "managed").unwrap();
+        fs::write(root.join("home").join(name), name).unwrap();
+    }
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['app']\n",
+            source.display(),
+            root.join("home").display()
+        ),
+    )
+    .unwrap();
+
+    fixture.assert_command(&["stow", "sync", "--force"], true);
+
+    for name in ["settings.json", "settings.toml"] {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("home/{name}.bak"))).unwrap(),
+            name
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn configs_apply_keeps_the_first_backup() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let target = root.join("home/.gitconfig");
+    fs::write(&target, "original").unwrap();
+    let configure = |name: &str| {
+        fs::write(
+            root.join("config/config.toml"),
+            format!(
+                "[configs.git]\ntarget='{}'\n[configs.git.user]\nname='{name}'\n",
+                target.display()
+            ),
+        )
+        .unwrap();
+    };
+
+    configure("first");
+    fixture.assert_command(&["configs", "apply"], true);
+    let generated = fs::read_to_string(&target).unwrap();
+    // Applying the same settings again needs no backup.
+    fixture.assert_command(&["configs", "apply"], true);
+    assert!(!root.join("home/.gitconfig.bak.1").exists());
+    configure("second");
+    fixture.assert_command(&["configs", "apply"], true);
+
+    assert_eq!(
+        fs::read_to_string(root.join("home/.gitconfig.bak")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("home/.gitconfig.bak.1")).unwrap(),
+        generated
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn relocate_backs_up_a_file_once_before_any_change() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::write(root.join("config/config.toml"), "").unwrap();
+    fs::create_dir(root.join("home/new")).unwrap();
+    let shell = root.join("home/.zshrc");
+    let old = root.join("home/old");
+    let original = format!("export A=\"{0}/a\"\nexport B=\"{0}/b\"\n", old.display());
+    fs::write(&shell, &original).unwrap();
+
+    fixture.assert_command(&["relocate", "~/old", "~/new", "--yes"], true);
+
+    assert_eq!(
+        fs::read_to_string(root.join("home/.zshrc.bak")).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read_to_string(&shell).unwrap(),
+        original.replace("/old/", "/new/")
+    );
+    assert!(!root.join("home/.zshrc.bak.1").exists());
+}
