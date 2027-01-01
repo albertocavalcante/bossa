@@ -12,7 +12,7 @@ bossa collections audit <name>        # Find drift
 bossa collections snapshot <name>     # Regenerate config from disk
 bossa collections add <name> <url>    # Add repo to collection
 bossa collections rm <name> <repo>    # Remove repo from collection
-bossa collections clean <name>        # Delete clones (preserve config)
+bossa collections clean <name>        # Delete listed clones (preserve config)
 ```
 
 ## Defining Collections

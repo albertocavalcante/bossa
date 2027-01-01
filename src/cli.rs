@@ -537,7 +537,7 @@ pub enum CollectionsCommand {
         delete: bool,
     },
 
-    /// Clean collection (delete clones from disk, preserve config)
+    /// Clean collection (delete listed clones from disk, preserve config)
     Clean {
         /// Collection name
         name: String,

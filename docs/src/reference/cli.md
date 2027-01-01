@@ -300,7 +300,7 @@ Subcommands:
 | `snapshot` | Regenerate config from disk |
 | `add`      | Add repo to collection      |
 | `rm`       | Remove repo from collection |
-| `clean`    | Delete clones               |
+| `clean`    | Delete listed clones        |
 
 Examples:
 
