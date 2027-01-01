@@ -584,7 +584,10 @@ fn build_full_report_filtered(
         let mut report = build_report(&tree_a, &tree_b, &tree_target);
         // When the target folder is a link into a source, a backup made at the
         // target also appears there; it is not a file to copy
-        let stray = |entry: &FileEntry| is_backup_of_any(&entry.relative_path, &tree_target);
+        let stray = |entry: &FileEntry| {
+            tree_target.contains_key(&entry.relative_path)
+                && is_backup_of_any(&entry.relative_path, &tree_target)
+        };
         report.only_a.retain(|entry| !stray(entry));
         report.only_b.retain(|entry| !stray(entry));
 
