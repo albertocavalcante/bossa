@@ -2882,3 +2882,30 @@ fn caches_apply_respects_own_output_base_and_replaces_a_differing_property() {
             .contains(&format!("startup --output_base={base}/bazel\n"))
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn caches_apply_moves_into_an_empty_target_and_refuses_a_used_one() {
+    let fixture = caches_fixture("[[symlinks]]\nname='npm'\nsource='~/.npm'\ntarget='npm'\n");
+    let root = fixture.root.path();
+    // The mover is the system one, so the fixture PATH needs it.
+    std::os::unix::fs::symlink("/bin/mv", root.join("bin/mv")).unwrap();
+    let source = root.join("home/.npm");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("entry"), "cached").unwrap();
+    let cache_root = root.join("drive/caches");
+    let target = cache_root.join("npm");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("theirs"), "other").unwrap();
+
+    fixture.assert_command(&["caches", "apply"], false);
+    assert!(!source.is_symlink());
+    assert!(source.join("entry").exists());
+    assert!(!target.join(".npm").exists());
+
+    fs::remove_file(target.join("theirs")).unwrap();
+    fixture.assert_command(&["caches", "apply"], true);
+    assert!(source.is_symlink());
+    assert_eq!(fs::read_to_string(target.join("entry")).unwrap(), "cached");
+    assert!(!target.join(".npm").exists());
+}

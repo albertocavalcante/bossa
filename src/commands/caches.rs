@@ -223,18 +223,7 @@ fn apply(dry_run: bool) -> Result<()> {
                     // If source exists and is not a symlink, move it
                     if source.exists() && !source.is_symlink() {
                         println!("    Moving {} to {}", source.display(), target.display());
-                        let status = std::process::Command::new("mv")
-                            .arg(&source)
-                            .arg(&target)
-                            .status()
-                            .context("Failed to execute mv command")?;
-                        if !status.success() {
-                            bail!(
-                                "Failed to move {} to {}",
-                                source.display(),
-                                target.display()
-                            );
-                        }
+                        move_into_place(&source, &target)?;
                     }
 
                     // Create symlink
@@ -279,19 +268,7 @@ fn apply(dry_run: bool) -> Result<()> {
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    // Move existing to target
-                    let status = std::process::Command::new("mv")
-                        .arg(&source)
-                        .arg(&target)
-                        .status()
-                        .context("Failed to execute mv command")?;
-                    if !status.success() {
-                        bail!(
-                            "Failed to move {} to {}",
-                            source.display(),
-                            target.display()
-                        );
-                    }
+                    move_into_place(&source, &target)?;
                     // Create symlink
                     unix_fs::symlink(&target, &source)?;
                     // Track in unified symlink inventory
@@ -398,6 +375,37 @@ fn apply(dry_run: bool) -> Result<()> {
         ui::success("Cache configuration applied!");
     }
 
+    Ok(())
+}
+
+/// Move a cache so that `target` becomes it. An empty folder at `target` is
+/// replaced; anything else there is left alone, since `mv` would nest the cache
+/// inside a folder and overwrite a file.
+fn move_into_place(source: &Path, target: &Path) -> Result<()> {
+    if target.is_symlink() || target.exists() {
+        // `remove_dir` only succeeds on an empty, real directory
+        fs::remove_dir(target).with_context(|| {
+            format!(
+                "Not moving {}: {} already exists and is not an empty folder. \
+                 Merge them by hand, then run this again.",
+                source.display(),
+                target.display()
+            )
+        })?;
+    }
+
+    let status = std::process::Command::new("mv")
+        .arg(source)
+        .arg(target)
+        .status()
+        .context("Failed to execute mv command")?;
+    if !status.success() {
+        bail!(
+            "Failed to move {} to {}",
+            source.display(),
+            target.display()
+        );
+    }
     Ok(())
 }
 
