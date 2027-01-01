@@ -2599,3 +2599,201 @@ fn configured_sdk_and_cli_share_fixture_selection_and_outcomes() {
             .is_symlink()
     );
 }
+
+// A stand-in for npm or pnpm. Installed packages are files in
+// `<root>/<manager>-packages`, and global programs live in `<root>/<manager>/bin`.
+#[cfg(unix)]
+const FAKE_PACKAGE_MANAGER: &str = r#"#!/bin/sh
+set -eu
+root=${HOME%/home}
+me=${0##*/}
+list="$root/$me-packages"
+case "$1 ${2:-}" in
+"--version ") echo 1 ;;
+"config get") if [ "$me" = npm ]; then echo "$root/npm"; else echo undefined; fi ;;
+"bin -g") echo "$root/pnpm/bin" ;;
+"install -g")
+	: >"$root/$me/bin/mytool"
+	: >"$list"
+	;;
+"ls -g")
+	if [ -e "$list" ]; then deps='"mytool-pkg":{}'; else deps=; fi
+	if [ "$me" = npm ]; then
+		echo "{\"dependencies\":{$deps}}"
+	else
+		echo "[{\"dependencies\":{$deps}}]"
+	fi
+	;;
+"remove -g" | "uninstall -g")
+	if [ -e "$root/refuse" ]; then
+		echo "refused by $me"
+		exit 1
+	fi
+	echo "$me $1 $3" >>"$root/removed"
+	/bin/rm "$list" "$root/$me/bin/mytool"
+	;;
+*) exit 1 ;;
+esac
+"#;
+
+#[cfg(unix)]
+fn npm_tool_fixture(managers: &[&str], package: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    for manager in managers {
+        fs::create_dir_all(root.join(manager).join("bin")).unwrap();
+        fixture.executable(manager, FAKE_PACKAGE_MANAGER);
+    }
+    fs::write(
+        root.join("config/config.toml"),
+        format!("[tools.mytool]\nsource='npm'\nnpm_package='{package}'\n"),
+    )
+    .unwrap();
+    fixture.executable("mytool", "#!/bin/sh\n");
+    std::os::unix::fs::symlink("/usr/bin/which", root.join("bin/which")).unwrap();
+    fixture
+}
+
+#[cfg(unix)]
+fn write_legacy_record(fixture: &Fixture, install_path: &std::path::Path) {
+    fs::write(
+        fixture.root.path().join("config/tools.toml"),
+        format!(
+            "[tools.mytool]\nurl='npm:mytool-pkg'\nbinary='mytool'\ninstall_path='{}'\ninstalled_at='2026-01-01T00:00:00Z'\nsource='npm'\n",
+            install_path.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn recorded_tools(fixture: &Fixture) -> String {
+    fs::read_to_string(fixture.root.path().join("config/tools.toml")).unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn npm_tool_uninstall_never_touches_another_program_with_the_same_name() {
+    for (manager, package, expected) in [
+        ("pnpm", "mytool-pkg", "pnpm remove mytool-pkg\n"),
+        ("npm", "mytool-pkg@1.0.0", "npm uninstall mytool-pkg\n"),
+    ] {
+        let fixture = npm_tool_fixture(&[manager], package);
+        let root = fixture.root.path();
+        fixture.assert_command(&["tools", "apply", "mytool"], true);
+        fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
+
+        assert!(
+            root.join("bin/mytool").exists(),
+            "unrelated program removed"
+        );
+        assert!(!root.join(manager).join("bin/mytool").exists());
+        assert_eq!(fs::read_to_string(root.join("removed")).unwrap(), expected);
+        assert!(!recorded_tools(&fixture).contains("mytool"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn old_npm_record_is_removed_by_the_manager_that_has_the_package() {
+    let fixture = npm_tool_fixture(&["pnpm", "npm"], "mytool-pkg");
+    let root = fixture.root.path();
+    fs::write(root.join("pnpm-packages"), "").unwrap();
+    fs::write(root.join("pnpm/bin/mytool"), "").unwrap();
+    // The old lookup could record a program in npm's own directory.
+    fs::write(root.join("npm/bin/mytool"), "other").unwrap();
+    write_legacy_record(&fixture, &root.join("npm/bin/mytool"));
+
+    fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
+
+    assert!(root.join("npm/bin/mytool").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("removed")).unwrap(),
+        "pnpm remove mytool-pkg\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn old_npm_record_installed_by_both_managers_is_not_guessed() {
+    let fixture = npm_tool_fixture(&["pnpm", "npm"], "mytool-pkg");
+    let root = fixture.root.path();
+    fs::write(root.join("pnpm-packages"), "").unwrap();
+    fs::write(root.join("npm-packages"), "").unwrap();
+    write_legacy_record(&fixture, &root.join("bin/mytool"));
+
+    fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], false);
+
+    assert!(!root.join("removed").exists());
+    assert!(root.join("bin/mytool").exists());
+    assert!(recorded_tools(&fixture).contains("mytool"));
+}
+
+#[test]
+#[cfg(unix)]
+fn npm_tool_already_removed_only_drops_the_record() {
+    let fixture = npm_tool_fixture(&["pnpm"], "mytool-pkg");
+    let root = fixture.root.path();
+    fixture.assert_command(&["tools", "apply", "mytool"], true);
+    fs::remove_file(root.join("pnpm-packages")).unwrap();
+    fs::remove_file(root.join("pnpm/bin/mytool")).unwrap();
+
+    fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
+
+    assert!(!root.join("removed").exists());
+    assert!(root.join("bin/mytool").exists());
+    assert!(!recorded_tools(&fixture).contains("mytool"));
+}
+
+#[test]
+#[cfg(unix)]
+fn failed_npm_tool_removal_keeps_the_record_and_says_why() {
+    let fixture = npm_tool_fixture(&["pnpm"], "mytool-pkg");
+    let root = fixture.root.path();
+    fixture.assert_command(&["tools", "apply", "mytool"], true);
+    fs::write(root.join("refuse"), "").unwrap();
+
+    let output = fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], false);
+
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refused by pnpm"));
+    assert!(recorded_tools(&fixture).contains("mytool"));
+}
+
+#[test]
+#[cfg(unix)]
+fn pnpm_tool_not_listed_but_still_present_keeps_the_record() {
+    let fixture = npm_tool_fixture(&["pnpm"], "mytool-pkg");
+    let root = fixture.root.path();
+    fixture.assert_command(&["tools", "apply", "mytool"], true);
+    // As after a pnpm upgrade: the program stays but is no longer listed.
+    fs::remove_file(root.join("pnpm-packages")).unwrap();
+
+    for dry_run in [&["--dry-run"][..], &[]] {
+        let mut args = vec!["tools", "uninstall", "mytool", "--yes"];
+        args.extend(dry_run);
+        fixture.assert_command(&args, false);
+    }
+
+    assert!(root.join("pnpm/bin/mytool").exists());
+    assert!(recorded_tools(&fixture).contains("mytool"));
+}
+
+#[test]
+#[cfg(unix)]
+fn old_npm_record_without_an_owner_leaves_the_file_and_says_so() {
+    let fixture = npm_tool_fixture(&["pnpm", "npm"], "mytool-pkg");
+    let root = fixture.root.path();
+    write_legacy_record(&fixture, &root.join("bin/mytool"));
+
+    let output = fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(text.contains("left"), "{text}");
+    assert!(!text.contains("uninstalled successfully"), "{text}");
+    assert!(root.join("bin/mytool").exists());
+    assert!(!recorded_tools(&fixture).contains("mytool"));
+}

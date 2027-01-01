@@ -585,7 +585,7 @@ fn install_from_definition(
             let binary_path = find_npm_binary(&pm, &binary_name)?;
 
             Ok(InstalledTool {
-                url: format!("npm:{npm_package}"),
+                url: format!("{pm_name}:{npm_package}"),
                 binary: binary_name,
                 install_path: binary_path.to_string_lossy().to_string(),
                 installed_at: chrono::Utc::now().to_rfc3339(),
@@ -1071,6 +1071,20 @@ fn uninstall(ctx: &Context, name: &str, dry_run: bool, yes: bool) -> Result<()> 
 
     let binary_path = PathBuf::from(&tool.install_path);
 
+    // npm/pnpm own their global files, so removal goes through them
+    let package_removal = (tool.source == "npm")
+        .then(|| npm_removal(tool))
+        .transpose()?;
+    // A file the package manager does not claim means the removal is not done
+    let leftover = matches!(package_removal, Some(NpmRemoval::Gone(_))) && binary_path.exists();
+    if leftover && tool.url.starts_with("pnpm:") {
+        bail!(
+            "pnpm does not list the package, but {} is still there. Keeping '{name}' in state; \
+             remove it with the pnpm that installed it.",
+            binary_path.display()
+        );
+    }
+
     // Show what would be removed
     if !ctx.quiet {
         ui::header(&format!("Uninstall: {name}"));
@@ -1081,7 +1095,16 @@ fn uninstall(ctx: &Context, name: &str, dry_run: bool, yes: bool) -> Result<()> 
     }
 
     if dry_run {
-        if binary_path.exists() {
+        if let Some(removal) = &package_removal {
+            match removal {
+                NpmRemoval::Run(pm, args) => {
+                    ui::info(&format!("Would run: {pm} {}", args.join(" ")));
+                }
+                NpmRemoval::Gone(checked) => {
+                    ui::warn(&format!("Not installed globally according to {checked}"));
+                }
+            }
+        } else if binary_path.exists() {
             ui::info(&format!("Would remove: {}", binary_path.display()));
         } else {
             ui::warn(&format!("Binary not found at: {}", binary_path.display()));
@@ -1109,7 +1132,29 @@ fn uninstall(ctx: &Context, name: &str, dry_run: bool, yes: bool) -> Result<()> 
         .context(format!("Tool '{name}' not found"))?;
 
     let binary_path = PathBuf::from(&tool.install_path);
-    if binary_path.exists() {
+    if let Some(removal) = package_removal {
+        match removal {
+            NpmRemoval::Run(pm, args) => {
+                let output = Command::new(pm)
+                    .args(&args)
+                    .output()
+                    .with_context(|| format!("Failed to run {pm}"))?;
+                if !output.status.success() {
+                    bail!(
+                        "{pm} {} failed, keeping '{name}' in state:\n{}",
+                        args.join(" "),
+                        failure_text(&output)
+                    );
+                }
+                if !ctx.quiet {
+                    ui::info(&format!("Ran: {pm} {}", args.join(" ")));
+                }
+            }
+            NpmRemoval::Gone(checked) => ui::warn(&format!(
+                "Not installed globally according to {checked}; removing the record only"
+            )),
+        }
+    } else if binary_path.exists() {
         fs::remove_file(&binary_path)?;
         if !ctx.quiet {
             ui::info(&format!("Removed binary: {}", binary_path.display()));
@@ -1121,7 +1166,13 @@ fn uninstall(ctx: &Context, name: &str, dry_run: bool, yes: bool) -> Result<()> 
     // Save config
     crate::config::save_tools_config(crate::paths::environment(), &config)?;
 
-    if !ctx.quiet {
+    if leftover {
+        // An old record can point at another program, so the file stays
+        ui::warn(&format!(
+            "Forgot '{name}', but left {} in place: check whether you still need it",
+            binary_path.display()
+        ));
+    } else if !ctx.quiet {
         ui::success(&format!("Tool '{name}' uninstalled successfully!"));
     }
 
@@ -1966,71 +2017,159 @@ fn run_npm_install(
     })
 }
 
-/// Find where npm/pnpm installed a global binary.
-fn find_npm_binary(pm: &str, binary_name: &str) -> Result<PathBuf> {
-    // Get the global bin directory
-    let bin_dir_output = Command::new(pm)
-        .args(["config", "get", "prefix"])
-        .output()
-        .context("Failed to get npm prefix")?;
-
-    if !bin_dir_output.status.success() {
-        bail!("Failed to get {pm} prefix");
-    }
-
-    let prefix = String::from_utf8_lossy(&bin_dir_output.stdout)
-        .trim()
-        .to_string();
-
-    // npm/pnpm install binaries to prefix/bin on Unix, prefix on Windows
-    let bin_path = if cfg!(windows) {
-        PathBuf::from(&prefix).join(binary_name)
+/// Directory where the package manager links global binaries.
+fn npm_global_bin_dir(pm: &str) -> Result<PathBuf> {
+    // `pnpm config get prefix` prints `undefined`, so ask pnpm for the
+    // directory itself.
+    let args: &[&str] = if pm == "pnpm" {
+        &["bin", "-g"]
     } else {
-        PathBuf::from(&prefix).join("bin").join(binary_name)
+        &["config", "get", "prefix"]
     };
+    let output = Command::new(pm)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run {pm}"))?;
 
-    // Also check pnpm's default location
-    if !bin_path.exists() && pm == "pnpm" {
-        // pnpm often uses ~/.local/share/pnpm
-        if let Some(home) = dirs::home_dir() {
-            let pnpm_path = home
-                .join(".local")
-                .join("share")
-                .join("pnpm")
-                .join(binary_name);
-            if pnpm_path.exists() {
-                return Ok(pnpm_path);
-            }
-        }
+    let dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if !output.status.success() || !dir.is_absolute() {
+        bail!(
+            "Failed to get the {pm} global directory: {}",
+            failure_text(&output)
+        );
     }
 
-    if bin_path.exists() {
-        Ok(bin_path)
+    // npm installs binaries to prefix/bin on Unix, prefix on Windows
+    Ok(if pm == "pnpm" || cfg!(windows) {
+        dir
     } else {
-        // Try which/where as fallback
-        let which_cmd = if cfg!(windows) { "where" } else { "which" };
-        let which_output = Command::new(which_cmd).arg(binary_name).output();
+        dir.join("bin")
+    })
+}
 
-        if let Ok(output) = which_output
-            && output.status.success()
-        {
-            let path = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !path.is_empty() {
-                return Ok(PathBuf::from(path));
-            }
-        }
-
+/// Find where npm/pnpm installed a global binary.
+///
+/// Only the package manager's own directory is searched: a same-named program
+/// elsewhere on `PATH` is not ours.
+fn find_npm_binary(pm: &str, binary_name: &str) -> Result<PathBuf> {
+    let bin_path = npm_global_bin_dir(pm)?.join(binary_name);
+    if !bin_path.exists() {
         bail!(
             "Binary '{}' not found after {} install. Expected at: {}",
             binary_name,
             pm,
             bin_path.display()
+        );
+    }
+    Ok(bin_path)
+}
+
+/// pnpm prints its errors on stdout, npm on stderr.
+fn failure_text(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    text.trim().to_string()
+}
+
+/// How to remove an npm tool.
+enum NpmRemoval {
+    /// Run this program with these arguments.
+    Run(&'static str, Vec<String>),
+    /// No checked package manager has the package; only the record is left.
+    Gone(String),
+}
+
+/// Whether `pm` has `package` installed globally, or `None` if `pm` itself is
+/// not installed.
+fn has_global_package(pm: &str, package: &str) -> Result<Option<bool>> {
+    let output = match Command::new(pm)
+        .args(["ls", "-g", "--depth=0", "--json"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("Failed to run {pm}")),
+    };
+    // npm exits non-zero for unrelated tree problems but still prints the
+    // list, so the JSON decides. npm prints an object, pnpm an array.
+    let listing: serde_json::Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "Could not list {pm} global packages: {}",
+            failure_text(&output)
         )
+    })?;
+    if listing.get("error").is_some() {
+        bail!(
+            "Could not list {pm} global packages: {}",
+            failure_text(&output)
+        );
+    }
+    let roots = match &listing {
+        serde_json::Value::Array(roots) => roots.iter().collect(),
+        root => vec![root],
+    };
+    Ok(Some(roots.iter().any(|root| {
+        root.get("dependencies")
+            .is_some_and(|deps| deps.get(package).is_some())
+    })))
+}
+
+/// Decide how to remove an npm tool by asking which manager has its package.
+///
+/// Installs are recorded as `pnpm:<package>` or `npm:<package>`. Older records
+/// say `npm:` for both and may point at an unrelated program, so the recorded
+/// path is never trusted.
+fn npm_removal(tool: &InstalledTool) -> Result<NpmRemoval> {
+    let (recorded, spec) = tool
+        .url
+        .split_once(':')
+        .filter(|(pm, spec)| matches!(*pm, "npm" | "pnpm") && !spec.is_empty())
+        .with_context(|| format!("Unknown npm package in tool record: {}", tool.url))?;
+    // A configured name may carry a version, which removal does not accept.
+    let package = match spec.rfind('@') {
+        Some(at) if at > 0 => &spec[..at],
+        _ => spec,
+    };
+
+    let candidates: &[&'static str] = if recorded == "pnpm" {
+        &["pnpm"]
+    } else {
+        &["pnpm", "npm"]
+    };
+    let mut checked = Vec::new();
+    let mut owners = Vec::new();
+    for &pm in candidates {
+        if let Some(installed) = has_global_package(pm, package)? {
+            checked.push(pm);
+            if installed {
+                owners.push(pm);
+            }
+        }
+    }
+
+    match owners.as_slice() {
+        [pm] => {
+            let verb = if *pm == "pnpm" { "remove" } else { "uninstall" };
+            Ok(NpmRemoval::Run(
+                pm,
+                vec![verb.into(), "-g".into(), package.into()],
+            ))
+        }
+        [] if !checked.is_empty() => Ok(NpmRemoval::Gone(checked.join(" and "))),
+        [] => bail!(
+            "Cannot check for {package}: {} not found",
+            candidates.join(" and ")
+        ),
+        _ => bail!(
+            "Both {} have {package} installed globally. Remove the one you do not want, \
+             then run this again.",
+            owners.join(" and ")
+        ),
     }
 }
 
