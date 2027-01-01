@@ -3044,3 +3044,83 @@ fn relocate_backs_up_a_file_once_before_any_change() {
     );
     assert!(!root.join("home/.zshrc.bak.1").exists());
 }
+
+/// A `dotfiles reconcile` fixture with one package, and the three copies of a
+/// file in it: source A, source B and the target.
+fn reconcile_fixture(contents: [&str; 3]) -> (Fixture, [std::path::PathBuf; 3]) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path().to_path_buf();
+    let paths = ["a", "b", "home"].map(|side| root.join(side).join("sh/rc"));
+    for (path, content) in paths.iter().zip(contents) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[dotfiles_reconcile]\nsource_a='{}'\nsource_b='{}'\ntarget='{}'\npackages=['sh']\n",
+            root.join("a").display(),
+            root.join("b").display(),
+            root.join("home").display()
+        ),
+    )
+    .unwrap();
+    (fixture, paths)
+}
+
+fn read_all(paths: &[std::path::PathBuf; 3]) -> [String; 3] {
+    std::array::from_fn(|i| fs::read_to_string(&paths[i]).unwrap())
+}
+
+#[test]
+#[cfg(unix)]
+fn reconcile_keeps_a_target_edit_unless_told_otherwise() {
+    let (fixture, paths) = reconcile_fixture(["source", "source", "edited"]);
+
+    fixture.assert_command(&["dotfiles", "reconcile"], true);
+    assert_eq!(read_all(&paths), ["source", "source", "edited"]);
+
+    fixture.assert_command(&["dotfiles", "reconcile", "--strategy", "a-wins"], true);
+    assert_eq!(read_all(&paths), ["source", "source", "source"]);
+    let backup = paths[2].with_file_name("rc.bak");
+    assert_eq!(fs::read_to_string(backup).unwrap(), "edited");
+
+    let after = fixture.assert_command(&["dotfiles", "reconcile"], true);
+    assert!(String::from_utf8_lossy(&after.stdout).contains("in sync"));
+}
+
+#[test]
+#[cfg(unix)]
+fn reconcile_applies_the_chosen_side_when_all_three_differ() {
+    for (strategy, expected) in [("a-wins", "a"), ("b-wins", "b")] {
+        let (fixture, paths) = reconcile_fixture(["a", "b", "t"]);
+
+        fixture.assert_command(&["dotfiles", "reconcile", "--strategy", strategy], true);
+
+        assert_eq!(read_all(&paths), [expected; 3], "{strategy}");
+        let backup = paths[2].with_file_name("rc.bak");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "t");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn reconcile_newest_wins_counts_the_target() {
+    let (fixture, paths) = reconcile_fixture(["old", "old", "newer"]);
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for path in &paths[..2] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+    }
+
+    fixture.assert_command(
+        &["dotfiles", "reconcile", "--strategy", "newest-wins"],
+        true,
+    );
+
+    assert_eq!(read_all(&paths), ["newer"; 3]);
+}

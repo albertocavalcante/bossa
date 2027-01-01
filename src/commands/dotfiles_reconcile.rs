@@ -179,128 +179,40 @@ pub fn reconcile(
         );
     }
 
-    // Handle drifted files
-    for entry in &report.drifted {
-        match (&entry.state, strategy) {
-            (FileState::DriftedTargetMatchesA { .. }, ReconcileStrategy::AWins) => {
+    // Handle files that differ, including edits made at the target (A == B != target)
+    let mut left = 0usize;
+    for entry in report.drifted.iter().chain(&report.stale) {
+        let a = source_a.join(&entry.relative_path);
+        let b = source_b.join(&entry.relative_path);
+        let deployed = target.join(&entry.relative_path);
+        let edited_at_target = matches!(entry.state, FileState::StaleTarget { .. });
+        match winner(strategy, edited_at_target, &a, &b, &deployed) {
+            Ok(side) => {
+                let (from, label) = match side {
+                    Side::A => (&a, "from A"),
+                    Side::B => (&b, "from B"),
+                    Side::Target => (&deployed, "from target"),
+                };
                 println!(
                     "  {} {} ({})",
                     "→".cyan(),
                     entry.relative_path,
-                    "A → B (A-wins, target matches A)".dimmed()
+                    label.dimmed()
                 );
                 if !dry_run {
-                    copy_file(
-                        &source_a.join(&entry.relative_path),
-                        &source_b.join(&entry.relative_path),
-                    )?;
+                    apply_winner(from, [&a, &b], &deployed)?;
                     copied += 1;
                 }
             }
-            (FileState::DriftedTargetMatchesB { .. }, ReconcileStrategy::BWins) => {
-                println!(
-                    "  {} {} ({})",
-                    "→".cyan(),
-                    entry.relative_path,
-                    "B → A (B-wins, target matches B)".dimmed()
-                );
-                if !dry_run {
-                    copy_file(
-                        &source_b.join(&entry.relative_path),
-                        &source_a.join(&entry.relative_path),
-                    )?;
-                    copied += 1;
-                }
-            }
-            (FileState::DriftedTargetMatchesA { .. }, ReconcileStrategy::BWins) => {
-                println!(
-                    "  {} {} ({})",
-                    "→".cyan(),
-                    entry.relative_path,
-                    "B → A,target (B-wins)".dimmed()
-                );
-                if !dry_run {
-                    let src = source_b.join(&entry.relative_path);
-                    copy_file(&src, &source_a.join(&entry.relative_path))?;
-                    copy_file(&src, &target.join(&entry.relative_path))?;
-                    copied += 1;
-                }
-            }
-            (FileState::DriftedTargetMatchesB { .. }, ReconcileStrategy::AWins) => {
-                println!(
-                    "  {} {} ({})",
-                    "→".cyan(),
-                    entry.relative_path,
-                    "A → B,target (A-wins)".dimmed()
-                );
-                if !dry_run {
-                    let src = source_a.join(&entry.relative_path);
-                    copy_file(&src, &source_b.join(&entry.relative_path))?;
-                    copy_file(&src, &target.join(&entry.relative_path))?;
-                    copied += 1;
-                }
-            }
-            (_, ReconcileStrategy::NewestWins) => {
-                let a_path = source_a.join(&entry.relative_path);
-                let b_path = source_b.join(&entry.relative_path);
-                let a_newer = is_newer(&a_path, &b_path);
-                if a_newer {
-                    println!(
-                        "  {} {} ({})",
-                        "→".cyan(),
-                        entry.relative_path,
-                        "A → B (newest-wins, A is newer)".dimmed()
-                    );
-                    if !dry_run {
-                        copy_file(&a_path, &b_path)?;
-                        copied += 1;
-                    }
-                } else {
-                    println!(
-                        "  {} {} ({})",
-                        "→".cyan(),
-                        entry.relative_path,
-                        "B → A (newest-wins, B is newer)".dimmed()
-                    );
-                    if !dry_run {
-                        copy_file(&b_path, &a_path)?;
-                        copied += 1;
-                    }
-                }
-            }
-            (_, ReconcileStrategy::Interactive) => {
+            Err(reason) => {
                 println!(
                     "  {} {} ({})",
                     "⚠".yellow(),
                     entry.relative_path,
-                    "conflict - skipped (interactive not yet implemented)".dimmed()
+                    reason.dimmed()
                 );
+                left += 1;
             }
-            _ => {
-                println!(
-                    "  {} {} ({})",
-                    "?".bright_black(),
-                    entry.relative_path,
-                    "unhandled state".dimmed()
-                );
-            }
-        }
-    }
-
-    // Handle stale target files (A == B != target)
-    for entry in &report.stale {
-        println!(
-            "  {} {} ({})",
-            "⚠".yellow(),
-            entry.relative_path,
-            "target diverged from sources".dimmed()
-        );
-        if !dry_run {
-            copy_file(
-                &source_a.join(&entry.relative_path),
-                &target.join(&entry.relative_path),
-            )?;
-            copied += 1;
         }
     }
 
@@ -312,6 +224,9 @@ pub fn reconcile(
         );
     } else {
         println!("{} {copied} files reconciled", "✓".green());
+        if left > 0 {
+            println!("{} {left} files left different", "⚠".yellow());
+        }
     }
 
     Ok(())
@@ -512,7 +427,11 @@ fn build_report(tree_a: &FileTree, tree_b: &FileTree, tree_target: &FileTree) ->
             FileState::Synced => report.synced.push(entry),
             FileState::OnlyInA { .. } => report.only_a.push(entry),
             FileState::OnlyInB { .. } => report.only_b.push(entry),
-            FileState::OnlyInTarget { .. } => report.only_target.push(entry),
+            FileState::OnlyInTarget { .. } => {
+                if !is_backup_of_any(&entry.relative_path, tree_target) {
+                    report.only_target.push(entry);
+                }
+            }
             FileState::DriftedTargetMatchesA { .. }
             | FileState::DriftedTargetMatchesB { .. }
             | FileState::DriftedAllDiffer { .. } => report.drifted.push(entry),
@@ -541,6 +460,17 @@ fn build_report(tree_a: &FileTree, tree_b: &FileTree, tree_target: &FileTree) ->
         .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
     report
+}
+
+/// True for `<name>.bak` or `<name>.bak.N` next to a `<name>` in `tree`
+fn is_backup_of_any(path: &str, tree: &FileTree) -> bool {
+    let unnumbered = path
+        .rsplit_once('.')
+        .filter(|(_, n)| n.parse::<u32>().is_ok())
+        .map_or(path, |(rest, _)| rest);
+    unnumbered
+        .strip_suffix(".bak")
+        .is_some_and(|original| tree.contains_key(original))
 }
 
 /// Classify a file's state based on presence/absence and hash values
@@ -1213,6 +1143,74 @@ fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     }
     fs::copy(src, dst)
         .with_context(|| format!("Failed to copy {} → {}", src.display(), dst.display()))?;
+    Ok(())
+}
+
+/// The copy of a differing file that the others are made to match
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    A,
+    B,
+    Target,
+}
+
+/// Which copy `strategy` keeps, or why it leaves the file alone.
+fn winner(
+    strategy: ReconcileStrategy,
+    edited_at_target: bool,
+    a: &Path,
+    b: &Path,
+    target: &Path,
+) -> std::result::Result<Side, &'static str> {
+    match strategy {
+        ReconcileStrategy::AWins if a.is_file() => Ok(Side::A),
+        ReconcileStrategy::AWins => Err("skipped: A-wins and not in A"),
+        ReconcileStrategy::BWins if b.is_file() => Ok(Side::B),
+        ReconcileStrategy::BWins => Err("skipped: B-wins and not in B"),
+        ReconcileStrategy::NewestWins => {
+            // Ties go to A, then B
+            let mut newest = None;
+            for (side, path) in [(Side::A, a), (Side::B, b), (Side::Target, target)] {
+                if path.is_file() && newest.is_none_or(|(_, best)| is_newer(path, best)) {
+                    newest = Some((side, path));
+                }
+            }
+            newest
+                .map(|(side, _)| side)
+                .ok_or("skipped: no file to copy")
+        }
+        ReconcileStrategy::Interactive if edited_at_target => {
+            Err("edited at target, skipped: use --strategy to choose a side")
+        }
+        ReconcileStrategy::Interactive => {
+            Err("conflict - skipped (interactive not yet implemented)")
+        }
+    }
+}
+
+/// Make the target and both sources match `from`. A target that is replaced is
+/// backed up first, so an edit made there is never lost.
+fn apply_winner(from: &Path, sources: [&Path; 2], target: &Path) -> Result<()> {
+    let content = fs::read(from).with_context(|| format!("Failed to read {}", from.display()))?;
+    // Also true for `from` itself and for links to it, which must not be
+    // copied onto themselves
+    let matches = |path: &Path| fs::read(path).is_ok_and(|current| current == content);
+
+    // Before the sources: the target may be a link to one of them
+    if !matches(target) {
+        if target.exists() {
+            let backup = crate::paths::backup_path(target);
+            fs::copy(target, &backup)
+                .with_context(|| format!("Failed to back up {}", target.display()))?;
+            println!("    {} backed up to {}", "→".dimmed(), backup.display());
+        }
+        copy_file(from, target)?;
+    }
+    for source in sources {
+        if !matches(source) {
+            copy_file(from, source)?;
+        }
+    }
     Ok(())
 }
 
