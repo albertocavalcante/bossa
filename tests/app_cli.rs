@@ -3700,6 +3700,10 @@ fn relocate_keeps_a_tracked_link_that_was_repointed() {
     fs::remove_file(home.join(".mine")).unwrap();
     std::os::unix::fs::symlink(&mine, home.join(".mine")).unwrap();
 
+    let output = fixture.assert_command(&["relocate", "~/old", "~/new", "--dry-run"], true);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("so it is kept"), "{shown}");
+
     let output = fixture.assert_command(&["relocate", "~/old", "~/new", "--yes"], true);
 
     let shown = String::from_utf8_lossy(&output.stdout);
@@ -3708,5 +3712,14 @@ fn relocate_keeps_a_tracked_link_that_was_repointed() {
     assert_eq!(
         fs::read_link(home.join(".tracked")).unwrap(),
         home.join("new/pkg/.tracked")
+    );
+
+    // The record follows, so a second move finds the link again
+    fs::create_dir_all(home.join("newer/pkg")).unwrap();
+    fs::write(home.join("newer/pkg/.tracked"), "REPO").unwrap();
+    fixture.assert_command(&["relocate", "~/new", "~/newer", "--yes"], true);
+    assert_eq!(
+        fs::read_link(home.join(".tracked")).unwrap(),
+        home.join("newer/pkg/.tracked")
     );
 }
