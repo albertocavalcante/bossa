@@ -970,6 +970,8 @@ fn clean(_ctx: &Context, collection_name: &str, skip_confirm: bool, dry_run: boo
     let pb = progress::spinner("Scanning for cloned repositories...");
 
     let mut cloned_repos: Vec<(String, PathBuf, u64)> = Vec::new();
+    // Checkouts the config does not list could not be cloned again
+    let mut kept: Vec<String> = Vec::new();
 
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
@@ -984,11 +986,20 @@ fn clean(_ctx: &Context, collection_name: &str, skip_confirm: bool, dry_run: boo
         }
 
         let name = entry.file_name().to_string_lossy().to_string();
+        if !collection.repos.iter().any(|repo| repo.name == name) {
+            kept.push(name);
+            continue;
+        }
         let size = dir_size(&path).unwrap_or(0);
         cloned_repos.push((name, path, size));
     }
 
     progress::finish_success(&pb, "Scan complete");
+
+    kept.sort();
+    for name in &kept {
+        ui::info(&format!("Keeping {name}: not in the collection"));
+    }
 
     if cloned_repos.is_empty() {
         ui::info("No cloned repositories found. Nothing to clean.");

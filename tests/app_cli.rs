@@ -2917,3 +2917,32 @@ fn caches_apply_moves_into_an_empty_target_and_refuses_a_used_one() {
     assert_eq!(fs::read_to_string(target.join("entry")).unwrap(), "cached");
     assert!(!target.join(".npm").exists());
 }
+
+#[test]
+fn collections_clean_keeps_checkouts_the_config_does_not_list() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let collection = root.join("collection");
+    for name in ["listed", "mine"] {
+        fs::create_dir_all(collection.join(name).join(".git")).unwrap();
+        fs::write(collection.join(name).join("work"), "uncommitted").unwrap();
+    }
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[collections.fixture]\npath='{}'\n[[collections.fixture.repos]]\nname='listed'\nurl='unused'\n",
+            collection.display()
+        ),
+    )
+    .unwrap();
+
+    let preview = fixture.assert_command(&["collections", "clean", "fixture", "--dry-run"], true);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Keeping mine"));
+    fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    assert!(!collection.join("listed").exists());
+    assert_eq!(
+        fs::read_to_string(collection.join("mine/work")).unwrap(),
+        "uncommitted"
+    );
+}
