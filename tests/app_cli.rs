@@ -3178,3 +3178,33 @@ fn reconcile_leaves_backups_in_a_folded_source_alone() {
     assert!(String::from_utf8_lossy(&after.stdout).contains("in sync"));
     assert!(!paths[1].with_file_name("rc.bak").exists());
 }
+
+#[test]
+fn stow_unlink_keeps_links_that_point_somewhere_else() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let source = root.join("source");
+    fs::create_dir_all(source.join("shell")).unwrap();
+    fs::write(source.join("shell/.ours"), "managed").unwrap();
+    fs::write(source.join("shell/.theirs"), "managed").unwrap();
+    std::os::unix::fs::symlink(source.join("shell/.ours"), root.join("home/.ours")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("home/.theirs")).unwrap();
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['shell']\n",
+            source.display(),
+            root.join("home").display()
+        ),
+    )
+    .unwrap();
+
+    let output = fixture.assert_command(&["stow", "unlink", "shell"], true);
+
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Keeping"));
+    assert!(root.join("home/.ours").symlink_metadata().is_err());
+    assert_eq!(
+        fs::read_link(root.join("home/.theirs")).unwrap(),
+        root.join("elsewhere")
+    );
+}

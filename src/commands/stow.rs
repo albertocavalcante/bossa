@@ -611,11 +611,21 @@ fn unlink(packages: &[String], dry_run: bool) -> Result<()> {
         ..
     } = collect_symlink_ops(&filtered_config)?;
 
-    // Only unlink correct symlinks (not missing or blocked)
+    // Only unlink correct symlinks: a link that points elsewhere is not ours
     let to_unlink: Vec<_> = ops
         .iter()
-        .filter(|op| matches!(op.state, SymlinkState::Correct | SymlinkState::Wrong { .. }))
+        .filter(|op| matches!(op.state, SymlinkState::Correct))
         .collect();
+    for op in &ops {
+        if let SymlinkState::Wrong { actual, .. } = &op.state {
+            println!(
+                "  {} Keeping {}: it points to {}",
+                "!".yellow(),
+                contract_home(&op.target),
+                contract_home(actual)
+            );
+        }
+    }
 
     if to_unlink.is_empty() {
         print_missing_packages(&missing_packages);
