@@ -3723,3 +3723,38 @@ fn relocate_keeps_a_tracked_link_that_was_repointed() {
         home.join("newer/pkg/.tracked")
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn relocate_run_twice_does_not_move_links_again() {
+    // A new path that starts with the old one's text, or lies inside it
+    for moved_to in ["dots-new", "dots/archive"] {
+        let fixture = Fixture::new();
+        let home = fixture.root.path().join("home");
+        for folder in ["dots", moved_to, "dots-other"] {
+            fs::create_dir_all(home.join(folder).join("pkg")).unwrap();
+        }
+        for folder in ["dots", moved_to] {
+            fs::write(home.join(folder).join("pkg/.f"), "REPO").unwrap();
+        }
+        fs::write(
+            fixture.root.path().join("config/config.toml"),
+            format!(
+                "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['pkg']\n",
+                home.join("dots").display(),
+                home.display()
+            ),
+        )
+        .unwrap();
+        fixture.assert_command(&["stow", "sync"], true);
+
+        let to = format!("~/{moved_to}");
+        for _ in 0..2 {
+            fixture.assert_command(&["relocate", "~/dots", &to, "--yes"], true);
+            assert_eq!(
+                fs::read_link(home.join(".f")).unwrap(),
+                home.join(moved_to).join("pkg/.f")
+            );
+        }
+    }
+}

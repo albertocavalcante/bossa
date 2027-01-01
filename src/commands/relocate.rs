@@ -49,6 +49,13 @@ fn run_with_confirmation(
         .symlinks
         .find_by_source_prefix(&from_path)
         .into_iter()
+        // Whole path components only: `dots` is not a prefix of `dots-new`. With
+        // the destination inside the old folder, what is there has moved already.
+        .filter(|link| {
+            let source = Path::new(&link.source);
+            source.starts_with(&from_path)
+                && !(to_path.starts_with(&from_path) && source.starts_with(&to_path))
+        })
         .cloned()
         .collect();
 
@@ -89,6 +96,9 @@ fn run_with_confirmation(
                     "!".yellow(),
                     current.display()
                 ),
+                TrackedLink::Gone => {
+                    println!("    {} no link there, so nothing changes", "!".yellow());
+                }
                 _ => println!(
                     "    {} {} -> {}",
                     "->".cyan(),
@@ -216,10 +226,10 @@ fn update_shell_config(
 
 /// Where a tracked link should lead after the move
 fn relocated(symlink: &TrackedSymlink, from: &Path, to: &Path) -> PathBuf {
-    PathBuf::from(symlink.source.replace(
-        from.to_string_lossy().as_ref(),
-        to.to_string_lossy().as_ref(),
-    ))
+    match Path::new(&symlink.source).strip_prefix(from) {
+        Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+        _ => to.to_path_buf(),
+    }
 }
 
 /// What is at the place of a tracked link
