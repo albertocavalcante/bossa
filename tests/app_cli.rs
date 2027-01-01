@@ -3482,3 +3482,26 @@ fn stow_links_packages_kept_directly_in_the_target_folder() {
     fixture.assert_command(&["stow", "sync"], true);
     assert!(home.join("new/.rc").is_symlink());
 }
+
+#[test]
+#[cfg(unix)]
+fn stow_links_when_the_shared_source_and_target_folder_is_a_link() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path().join("home");
+    let linked = fixture.root.path().join("linked-home");
+    std::os::unix::fs::symlink(&home, &linked).unwrap();
+    fs::create_dir_all(home.join("pkg")).unwrap();
+    fs::write(home.join("pkg/.rc"), "RC").unwrap();
+    fs::write(
+        fixture.root.path().join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{0}'\ntarget='{0}'\npackages=['pkg']\n",
+            linked.display()
+        ),
+    )
+    .unwrap();
+
+    fixture.assert_command(&["stow", "sync"], true);
+
+    assert!(home.join(".rc").is_symlink());
+}

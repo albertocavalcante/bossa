@@ -1023,8 +1023,12 @@ fn walk_package(
 /// with packages kept directly in the home folder.
 fn source_trees(config: &SymlinksConfig) -> Vec<PathBuf> {
     let base = expand_path(&config.source);
-    // The target folder may not exist yet, so resolve it like a target
-    let target = resolved_entry(&expand_path(&config.target));
+    // The target folder may be a link, or may not exist yet
+    let target = expand_path(&config.target);
+    let target = target
+        .canonicalize()
+        .ok()
+        .or_else(|| resolved_entry(&target));
     let whole = base
         .canonicalize()
         .ok()
