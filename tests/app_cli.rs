@@ -3549,6 +3549,8 @@ fn sync_keeps_links_that_point_somewhere_else() {
 
         let shown = String::from_utf8_lossy(&output.stdout);
         assert!(shown.contains("--force"), "{shown}");
+        assert!(shown.contains("users-file"), "{shown}");
+        assert!(shown.contains("old/.moved"), "{shown}");
         assert_eq!(fs::read_link(home.join(".mine")).unwrap(), mine);
         assert_eq!(
             fs::read_link(home.join(".rel")).unwrap(),
@@ -3614,4 +3616,52 @@ fn stow_rechecks_a_target_that_changed_during_the_same_sync() {
         fs::read_to_string(root.join("outside/rc.bak")).unwrap(),
         "KEPT"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_keeps_links_to_tracked_links_that_lead_nowhere_for_now() {
+    for command in [&["stow", "sync"][..], &["dotfiles", "sync"][..]] {
+        let (fixture, source, home) = linked_elsewhere_fixture();
+        // Tracked links to something absent, such as an unmounted volume
+        let absent = fixture.root.path().join("absent");
+        fs::create_dir_all(source.join("other")).unwrap();
+        for path in ["other/.kept", "pkg/.own", "pkg/.kept"] {
+            std::os::unix::fs::symlink(&absent, source.join(path)).unwrap();
+        }
+        std::os::unix::fs::symlink(source.join("other/.kept"), home.join(".kept")).unwrap();
+        std::os::unix::fs::symlink("../source/pkg/.own", home.join(".own")).unwrap();
+
+        fixture.assert_command(command, true);
+
+        assert_eq!(
+            fs::read_link(home.join(".kept")).unwrap(),
+            source.join("other/.kept")
+        );
+        assert_eq!(
+            fs::read_link(home.join(".own")).unwrap(),
+            std::path::Path::new("../source/pkg/.own")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_previews_say_what_would_be_replaced_and_change_nothing() {
+    let (fixture, source, home) = linked_elsewhere_fixture();
+    fs::write(source.join("pkg/.file"), "REPO").unwrap();
+    fs::write(home.join(".file"), "USER").unwrap();
+
+    let output = fixture.assert_command(&["stow", "sync", "--force", "--dry-run"], true);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("to a backup"), "{shown}");
+    assert!(shown.contains("would replace"), "{shown}");
+    let output = fixture.assert_command(&["dotfiles", "sync", "--dry-run"], true);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("create/update 1 symlink"), "{shown}");
+    assert!(shown.contains("files blocked"), "{shown}");
+    fixture.assert_command(&["dotfiles", "sync"], true);
+
+    assert_eq!(fs::read_to_string(home.join(".file")).unwrap(), "USER");
+    assert!(!home.join(".file.bak").exists());
 }

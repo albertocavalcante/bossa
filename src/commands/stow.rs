@@ -397,6 +397,13 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
             contract_home(&op.target),
             contract_home(&op.source)
         );
+        if dry_run {
+            match plan(&op.state, &op.target, &sources, force) {
+                Action::BackUp => println!("    would move what is there to a backup"),
+                Action::Repair => print_replaced_link("would replace", &op.target),
+                _ => {}
+            }
+        }
 
         if !dry_run && apply(op, &sources, force)? {
             synced += 1;
@@ -467,8 +474,8 @@ fn plan(state: &SymlinkState, target: &Path, sources: &[PathBuf], force: bool) -
     }
 }
 
-/// True if the link at `target` leads to nothing inside the source tree, as one
-/// made by an earlier sync does after its file has moved
+/// True if the link at `target` names a place in the source tree where there is
+/// nothing any more, as one made by an earlier sync does after its file moved
 fn is_leftover(target: &Path, sources: &[PathBuf]) -> bool {
     let (Ok(link), Some(parent)) = (fs::read_link(target), target.parent()) else {
         return false;
@@ -476,9 +483,11 @@ fn is_leftover(target: &Path, sources: &[PathBuf]) -> bool {
     let link = parent.join(link);
     !target.exists()
         && resolved_entry(&link).is_some_and(|entry| {
-            !entry
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
+            // A link there that leads nowhere for now is still something
+            entry.symlink_metadata().is_err()
+                && !entry
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
                 && sources.iter().any(|source| entry.starts_with(source))
         })
 }
@@ -489,8 +498,11 @@ fn apply(op: &SymlinkOp, sources: &[PathBuf], force: bool) -> Result<bool> {
     let state = classify(&op.source, &op.target, sources);
     match plan(&state, &op.target, sources, force) {
         Action::Create => {}
-        Action::Repair => fs::remove_file(&op.target)
-            .with_context(|| format!("Failed to remove: {}", op.target.display()))?,
+        Action::Repair => {
+            print_replaced_link("replacing", &op.target);
+            fs::remove_file(&op.target)
+                .with_context(|| format!("Failed to remove: {}", op.target.display()))?;
+        }
         Action::BackUp => {
             let backup = crate::paths::backup_path(&op.target);
             fs::rename(&op.target, &backup).with_context(|| {
@@ -508,7 +520,7 @@ fn apply(op: &SymlinkOp, sources: &[PathBuf], force: bool) -> Result<bool> {
                 print_inside_source_skip(&op.target);
             } else {
                 println!(
-                    "{} Skipping {}: it changed during this sync",
+                    "{} Not linking {}: something else is there after an earlier step",
                     "⚠".yellow(),
                     contract_home(&op.target)
                 );
@@ -518,6 +530,15 @@ fn apply(op: &SymlinkOp, sources: &[PathBuf], force: bool) -> Result<bool> {
     }
     create_symlink(&op.source, &op.target)?;
     Ok(true)
+}
+
+/// Say where a leftover link led, since replacing it keeps no backup
+fn print_replaced_link(verb: &str, target: &Path) {
+    println!(
+        "    {verb} the link at {}, which led to {}",
+        contract_home(target),
+        contract_home(&fs::read_link(target).unwrap_or_default())
+    );
 }
 
 /// Report the targets sync does not touch without `--force`
@@ -1139,7 +1160,10 @@ fn check_symlink_state(source: &Path, target: &Path) -> SymlinkState {
         return SymlinkState::Missing;
     }
 
-    if target.is_symlink() {
+    if names_source(source, target) {
+        // Also when the source is itself a link that leads nowhere right now
+        SymlinkState::Correct
+    } else if target.is_symlink() {
         match fs::read_link(target) {
             Ok(link_target) => {
                 // Canonicalize for comparison
