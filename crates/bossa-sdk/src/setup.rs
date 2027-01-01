@@ -1267,7 +1267,7 @@ mod tests {
                     while !written() && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    assert!(written());
+                    assert!(written(), "cancel: the partial file was never written");
                     clone.cancel().unwrap();
                 }))
             } else {
@@ -1301,7 +1301,8 @@ mod tests {
             assert!(diagnostic.contains(reason), "{mode}: {diagnostic}");
             assert_eq!(
                 fs::read_to_string(destination.join("partial")).unwrap(),
-                "retained"
+                "retained",
+                "{mode}"
             );
         }
     }
