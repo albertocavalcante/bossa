@@ -81,7 +81,7 @@ impl ProgressCallback for MyProgress {
 - `scan(base_path, force, progress)` - Scan directory and update manifest
 - `stats()` - Get manifest statistics
 - `find_duplicates(min_size)` - Find duplicate file groups
-- `delete_duplicates(root, groups)` - Verify and delete duplicates, leaving inventory stale until a full rescan
+- `delete_duplicates(root, groups)` - Verify and delete duplicates, leaving inventory stale until a full rescan. Hard links to the kept file are left in place
 
 ### Types
 

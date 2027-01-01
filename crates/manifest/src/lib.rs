@@ -435,6 +435,9 @@ impl Manifest {
     /// durably mark inventory stale, then delete candidates. A failure may
     /// occur after partial deletion; stale state remains until a complete scan.
     /// This does not protect against adversarial replacement after verification.
+    ///
+    /// Hard links to the kept file are left in place. A deleted file that has
+    /// another link is counted, but its bytes are not, since they stay on disk.
     #[cfg(unix)]
     pub fn delete_duplicates(&self, root: &Path, groups: &[DuplicateGroup]) -> Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
@@ -532,7 +535,7 @@ impl Manifest {
                 fs::remove_file(candidate_path)?;
                 count += 1;
                 // The content stays on disk while another link to it does
-                if candidate_meta.nlink() == 1 {
+                if candidate_meta.nlink() <= 1 {
                     bytes += group.size_each;
                 }
             }
