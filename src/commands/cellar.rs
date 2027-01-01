@@ -353,12 +353,14 @@ fn restore(_ctx: &AppContext, pkg: &str) -> Result<()> {
     let external = external_cellar_path(&config);
 
     // The package first: its dependencies are read from the restored keg
+    let pkg = &restore_target(Path::new(LOCAL_CELLAR), &external, pkg)?;
     restore_single_keg(pkg, &external)?;
 
     let deps = dependencies_to_restore(pkg, &external, brew_deps)
         .with_context(|| format!("Restored {pkg}, but not its dependencies"))?;
     let mut found = 0usize;
     for dep in &deps {
+        let dep = &restore_target(Path::new(LOCAL_CELLAR), &external, dep)?;
         if external.join(dep).exists() {
             restore_single_keg(dep, &external)?;
             found += 1;
@@ -971,6 +973,7 @@ fn dependencies_to_restore(
 /// Returns whether anything had to be restored.
 fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<bool> {
     let local_cellar = Path::new(LOCAL_CELLAR);
+    let pkg = &restore_target(local_cellar, external_cellar, pkg)?;
     if !copy_keg_from_external(pkg, external_cellar, local_cellar, &mut run_rsync)? {
         return Ok(false);
     }
@@ -987,6 +990,43 @@ fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<bool> {
 
     println!("  {} Restored {}", "✓".green(), pkg);
     Ok(true)
+}
+
+/// The package to restore when asked for `pkg`. After a rename, Homebrew leaves
+/// `Cellar/<old>` linked to the new name, and restoring the old name means
+/// restoring that package. The link dangles once the package was trimmed.
+fn restore_target(local_cellar: &Path, external_cellar: &Path, pkg: &str) -> Result<String> {
+    let local = local_cellar.join(pkg);
+    for link in [&local, &external_cellar.join(pkg)] {
+        let Ok(target) = std::fs::read_link(link) else {
+            continue;
+        };
+        // Homebrew's link is a bare sibling name
+        let mut parts = target.components();
+        let (Some(std::path::Component::Normal(name)), None) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let real = external_cellar.join(name);
+        if real.is_symlink() || !real.is_dir() {
+            continue;
+        }
+        // A new machine gets the old name back too: receipts still use it
+        if local.symlink_metadata().is_err() {
+            std::fs::create_dir_all(local_cellar)?;
+            std::os::unix::fs::symlink(name, &local)
+                .with_context(|| format!("Failed to link {pkg} to {name}"))?;
+        }
+        return Ok(name.to_string());
+    }
+    // A link to nothing that can be restored would block the restore
+    if local.is_symlink() && !local.exists() && external_cellar.join(pkg).is_dir() {
+        std::fs::remove_file(&local)
+            .with_context(|| format!("Failed to remove the broken link {}", local.display()))?;
+    }
+    Ok(pkg.to_string())
 }
 
 /// Marks a restored keg that still has to be linked.
@@ -1845,6 +1885,54 @@ local = ["git", "neovim", "ripgrep"]
 
         assert!(cellar.join("newlib/2").is_dir());
         assert!(cellar.join("oldlib").is_symlink());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_restoring_an_old_name_after_trim_restores_the_renamed_package() {
+        // The external `oldlib` is either the stashed link or, from a stash made
+        // before the rename, a directory of its own.
+        for stashed_as_link in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let local = tmp.path().join("Cellar");
+            let external = tmp.path().join("external");
+            make_kegs(&local, &[("newlib", "2")]);
+            std::os::unix::fs::symlink("newlib", local.join("oldlib")).unwrap();
+            make_kegs(&external, &[("newlib", "2")]);
+            if stashed_as_link {
+                std::os::unix::fs::symlink("newlib", external.join("oldlib")).unwrap();
+            } else {
+                make_kegs(&external, &[("oldlib", "1")]);
+            }
+            std::fs::remove_dir_all(local.join("newlib")).unwrap();
+
+            let target = restore_target(&local, &external, "oldlib").unwrap();
+            assert_eq!(target, "newlib");
+            copy_keg_from_external(&target, &external, &local, &mut run_rsync).unwrap();
+
+            assert!(local.join("oldlib/2").is_dir());
+            assert!(local.join("oldlib").is_symlink());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_restore_target_recreates_a_renamed_link_and_drops_a_useless_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("Cellar");
+        let external = tmp.path().join("external");
+        make_kegs(&external, &[("newlib", "2"), ("solo", "1")]);
+        std::os::unix::fs::symlink("newlib", external.join("oldlib")).unwrap();
+
+        assert_eq!(
+            restore_target(&local, &external, "oldlib").unwrap(),
+            "newlib"
+        );
+        assert!(local.join("oldlib").is_symlink());
+
+        std::os::unix::fs::symlink("gone", local.join("solo")).unwrap();
+        assert_eq!(restore_target(&local, &external, "solo").unwrap(), "solo");
+        assert!(local.join("solo").symlink_metadata().is_err());
     }
 
     #[test]
