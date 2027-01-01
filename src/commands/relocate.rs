@@ -132,7 +132,9 @@ fn run_with_confirmation(
         // the rewritten text, and replace twice if the new path contains the old
         let mut updated = std::collections::BTreeSet::new();
         for r in &shell_refs {
-            if updated.insert(&r.file) {
+            // Two names can be one file, through a link
+            let file = fs::canonicalize(&r.file).unwrap_or_else(|_| r.file.clone());
+            if updated.insert(file) {
                 update_shell_config(r, &from_path, &to_path, !cmd.no_backup)?;
             }
         }

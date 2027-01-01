@@ -427,8 +427,9 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
                         backup.display()
                     )
                 })?;
-                create_symlink(&op.source, &op.target)?;
+                // Said first: the file has moved even if linking fails
                 println!("    {} backed up to {}", "→".dimmed(), backup.display());
+                create_symlink(&op.source, &op.target)?;
                 // Track the symlink in state
                 if let Some(ref mut s) = state {
                     track_symlink(s, &op.source, &op.target);

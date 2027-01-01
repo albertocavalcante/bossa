@@ -3027,11 +3027,18 @@ fn relocate_backs_up_a_file_once_before_any_change() {
     let old = root.join("home/old");
     let original = format!("export A=\"{0}/a\"\nexport B=\"{0}/b\"\n", old.display());
     fs::write(&shell, &original).unwrap();
+    // A second name for the same file must not rewrite it again
+    std::os::unix::fs::symlink(&shell, root.join("home/.zprofile")).unwrap();
 
     fixture.assert_command(&["relocate", "~/old", "~/new", "--yes"], true);
 
+    assert!(!root.join("home/.zprofile.bak").exists() || !root.join("home/.zshrc.bak").exists());
+    let backup = ["home/.zshrc.bak", "home/.zprofile.bak"]
+        .into_iter()
+        .find(|name| root.join(name).exists())
+        .unwrap();
     assert_eq!(
-        fs::read_to_string(root.join("home/.zshrc.bak")).unwrap(),
+        fs::read_to_string(root.join(backup)).unwrap(),
         original
     );
     assert_eq!(
