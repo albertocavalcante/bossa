@@ -1226,18 +1226,16 @@ mod tests {
                 if mode == "output" {
                     "while :; do printf 012345678901234567890123456789; done"
                 } else {
-                    "exec /bin/sleep 10"
+                    "exec /bin/sleep 30"
                 }
             );
             write_script(&git, &script);
             let destination = root.join("checkout");
             let env = std::iter::once(("PATH".into(), root.clone().into_os_string())).collect();
             let runner = git_runner(SystemRunner::new(env).with_limits(crate::ProcessLimits {
-                timeout: if mode == "timeout" {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(5)
-                },
+                // Also bounds the `--version` probe, so it has to leave a slow
+                // machine time to start the script
+                timeout: Duration::from_secs(5),
                 max_output_bytes: 1024,
             }));
             let plan = plan(
@@ -1261,7 +1259,8 @@ mod tests {
                 let clone = runner.clone();
                 let marker = destination.join("partial");
                 Some(std::thread::spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(4);
+                    // Counted from before apply starts, probes included
+                    let deadline = Instant::now() + Duration::from_secs(60);
                     while !marker.exists() && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(10));
                     }
