@@ -239,7 +239,10 @@ fn trim_at(
             // A `brew upgrade` may have run since the check above
             if let Some(problem) = external_copy_problem(local_cellar, external_cellar, pkg, verify)
             {
-                bail!("{pkg} changed during trim ({problem}). Run trim again.");
+                bail!(
+                    "{pkg} changed during trim ({problem}). Run 'bossa cellar sync' to back it \
+                     up and trim again."
+                );
             }
             unlink(pkg);
             remove_keg(local_cellar, pkg)?;
@@ -354,11 +357,19 @@ fn restore(_ctx: &AppContext, pkg: &str) -> Result<()> {
 
     let deps = dependencies_to_restore(pkg, &external, brew_deps)
         .with_context(|| format!("Restored {pkg}, but not its dependencies"))?;
+    let mut found = 0usize;
     for dep in &deps {
-        restore_single_keg(dep, &external)?;
+        if external.join(dep).exists() {
+            restore_single_keg(dep, &external)?;
+            found += 1;
+        } else if !Path::new(LOCAL_CELLAR).join(dep).exists() {
+            ui::warn(&format!(
+                "{pkg} needs {dep}, which is neither installed nor in the external cellar"
+            ));
+        }
     }
 
-    ui::success(&format!("Restored {pkg} (and {} deps)", deps.len()));
+    ui::success(&format!("Restored {pkg} (and {found} deps)"));
     Ok(())
 }
 
@@ -916,7 +927,7 @@ fn receipt_dependencies(keg: &Path) -> Option<BTreeSet<String>> {
     found
 }
 
-/// Dependencies of `pkg` that the external cellar holds. The receipts describe
+/// Keg names of the dependencies of `pkg`. The receipts describe
 /// the versions on the drive; `brew deps` is only the fallback.
 fn dependencies_to_restore(
     pkg: &str,
@@ -933,8 +944,8 @@ fn dependencies_to_restore(
             names
         }
     };
-    let ext_kegs: BTreeSet<String> = list_kegs(external_cellar).into_iter().collect();
-    Ok(deps.into_iter().filter(|d| ext_kegs.contains(d)).collect())
+    // Tap names are also listed under their keg name, which is what counts
+    Ok(deps.into_iter().filter(|d| !d.contains('/')).collect())
 }
 
 /// Restore a single keg from external cellar to local, then `brew link` it.
@@ -998,9 +1009,16 @@ fn copy_keg_from_external(
     let dst_keg = local_cellar.join(pkg);
     let marker = link_marker(local_cellar, pkg).context("Local Cellar has no parent directory")?;
     if dst_keg.exists() {
+        // Marked first, so a run that dies after copying still links
+        let unlinked = marker.exists();
+        std::fs::write(&marker, "")?;
         let before = count_entries(&dst_keg);
         complete_keg(&src_keg, &dst_keg, rsync)?;
-        return Ok(count_entries(&dst_keg) > before || marker.exists());
+        let needs_link = unlinked || count_entries(&dst_keg) > before;
+        if !needs_link {
+            std::fs::remove_file(&marker)?;
+        }
+        return Ok(needs_link);
     }
 
     let staging = local_cellar
@@ -1015,6 +1033,7 @@ fn copy_keg_from_external(
     let args = [
         "-a".to_string(),
         "--progress".to_string(),
+        "--exclude=._*".to_string(),
         format!("{}/", src_keg.display()),
         format!("{}/", staging.display()),
     ];
@@ -1046,9 +1065,12 @@ fn complete_keg(
                 src_keg.join(&version).display()
             ));
         } else {
+            // Not `-a`: it would reset the modes of existing directories, and
+            // `._*` files are only how exFAT stores attributes.
             rsync(&[
-                "-a".to_string(),
+                "-rl".to_string(),
                 "--ignore-existing".to_string(),
+                "--exclude=._*".to_string(),
                 format!("{}/", src_keg.join(&version).display()),
                 format!("{}/", dst_keg.join(&version).display()),
             ])?;
@@ -1947,5 +1969,48 @@ local = ["git", "neovim", "ripgrep"]
         let deps = dependencies_to_restore("node", &ext, |_| bail!("not needed")).unwrap();
         assert_eq!(deps, ["icu4c@78"]);
         dependencies_to_restore("icu4c@79", &ext, |_| bail!("brew failed")).unwrap_err();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_completing_a_full_keg_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        for cellar in [&local, &ext] {
+            make_kegs(cellar, &[("jq", "1.7")]);
+            std::fs::write(cellar.join("jq/1.7/jq"), "binary").unwrap();
+        }
+        // As exFAT presents a copy: its own modes and attribute files.
+        std::fs::write(ext.join("jq/1.7/._jq"), "attrs").unwrap();
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(ext.join("jq/1.7"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let before = mode(&local.join("jq/1.7"));
+
+        assert!(!copy_keg_from_external("jq", &ext, &local, &mut run_rsync).unwrap());
+
+        assert_eq!(mode(&local.join("jq/1.7")), before);
+        assert!(!local.join("jq/1.7/._jq").exists());
+        assert!(!link_marker(&local, "jq").unwrap().exists());
+    }
+
+    #[test]
+    fn test_restore_that_died_after_completing_still_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        make_kegs(&local, &[("jq", "1.7")]);
+        make_kegs(&ext, &[("jq", "1.7")]);
+        std::fs::write(ext.join("jq/1.7/jq"), "binary").unwrap();
+
+        copy_keg_from_external("jq", &ext, &local, &mut |args| {
+            run_rsync(args)?;
+            bail!("died")
+        })
+        .unwrap_err();
+
+        assert!(copy_keg_from_external("jq", &ext, &local, &mut run_rsync).unwrap());
     }
 }
