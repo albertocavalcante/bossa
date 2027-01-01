@@ -1231,7 +1231,7 @@ local = ["git", "neovim", "ripgrep"]
 
         result.unwrap();
         assert!(local.join("ffmpeg/7.1").is_dir(), "unverified: keep local");
-        assert!(unlinked.is_empty());
+        assert_eq!(unlinked, Vec::<String>::new());
     }
 
     #[test]
@@ -1251,7 +1251,7 @@ local = ["git", "neovim", "ripgrep"]
         result.unwrap();
         assert_eq!(calls, 1, "dry run must verify too");
         assert!(local.join("ffmpeg/7.1").is_dir());
-        assert!(unlinked.is_empty());
+        assert_eq!(unlinked, Vec::<String>::new());
     }
 
     #[test]
@@ -1267,7 +1267,7 @@ local = ["git", "neovim", "ripgrep"]
 
         result.unwrap();
         assert!(local.join("ffmpeg/7.1").is_dir(), "only copy must survive");
-        assert!(unlinked.is_empty());
+        assert_eq!(unlinked, Vec::<String>::new());
     }
 
     #[test]
@@ -1326,7 +1326,7 @@ local = ["git", "neovim", "ripgrep"]
 
         result.unwrap();
         assert!(local.join("ffmpeg/7.1").is_dir());
-        assert!(unlinked.is_empty());
+        assert_eq!(unlinked, Vec::<String>::new());
     }
 
     #[test]
@@ -1349,7 +1349,7 @@ local = ["git", "neovim", "ripgrep"]
 
         assert!(result.is_err());
         assert!(local.join("pcre2/10.44").is_dir());
-        assert!(unlinked.is_empty());
+        assert_eq!(unlinked, Vec::<String>::new());
     }
 
     #[test]
@@ -1416,7 +1416,7 @@ local = ["git", "neovim", "ripgrep"]
         })
         .unwrap_err();
         assert!(!local.join("jq").exists());
-        assert!(list_kegs(&local).is_empty());
+        assert_eq!(list_kegs(&local), Vec::<String>::new());
 
         assert!(copy_keg_from_external("jq", &ext, &local, &mut run_rsync).unwrap());
         assert_eq!(
