@@ -66,8 +66,8 @@ fn apply_git(
         }
 
         // Backup existing file
-        if target.exists() {
-            let backup = target.with_extension("gitconfig.bak");
+        if target.exists() && !fs::read(&target).is_ok_and(|old| old == content.as_bytes()) {
+            let backup = crate::paths::backup_path(&target);
             fs::copy(&target, &backup)
                 .with_context(|| format!("Failed to backup to {}", backup.display()))?;
             println!("  {} Backed up to {}", "→".dimmed(), backup.display());

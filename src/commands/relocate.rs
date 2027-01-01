@@ -128,8 +128,15 @@ fn run_with_confirmation(
 
     // Update shell configs
     if cmd.update_configs || !cmd.symlink {
+        // One rewrite covers every line of a file; a second one would back up
+        // the rewritten text, and replace twice if the new path contains the old
+        let mut updated = std::collections::BTreeSet::new();
         for r in &shell_refs {
-            update_shell_config(r, &from_path, &to_path, !cmd.no_backup)?;
+            // Two names can be one file, through a link
+            let file = fs::canonicalize(&r.file).unwrap_or_else(|_| r.file.clone());
+            if updated.insert(file) {
+                update_shell_config(r, &from_path, &to_path, !cmd.no_backup)?;
+            }
         }
     }
 
@@ -164,7 +171,7 @@ fn update_shell_config(
     );
 
     if backup {
-        let backup_path = reference.file.with_extension("bak");
+        let backup_path = crate::paths::backup_path(&reference.file);
         fs::copy(&reference.file, &backup_path)
             .with_context(|| format!("Failed to backup {}", reference.file.display()))?;
         println!("  {} Backed up {}", "->".dimmed(), backup_path.display());

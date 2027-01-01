@@ -145,6 +145,26 @@ pub fn identify_location(path: &Path, locations: &LocationsConfig) -> Option<Str
     None
 }
 
+/// A backup path for `path` that does not exist yet: `<name>.bak`, then
+/// `<name>.bak.1`, `<name>.bak.2`, ... The full file name is kept, so
+/// `init.lua` and `init.vim` never share a backup.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default();
+    let with_suffix = |suffix: &str| {
+        let mut file_name = name.to_os_string();
+        file_name.push(suffix);
+        path.with_file_name(file_name)
+    };
+
+    let mut candidate = with_suffix(".bak");
+    let mut n = 1;
+    while candidate.symlink_metadata().is_ok() {
+        candidate = with_suffix(&format!(".bak.{n}"));
+        n += 1;
+    }
+    candidate
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
