@@ -3673,3 +3673,88 @@ fn sync_previews_say_what_would_be_replaced_and_change_nothing() {
     assert_eq!(fs::read_to_string(home.join(".file")).unwrap(), "USER");
     assert!(!home.join(".file.bak").exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn relocate_keeps_a_tracked_link_that_was_repointed() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path().join("home");
+    for folder in ["old/pkg", "new/pkg"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+        fs::write(home.join(folder).join(".mine"), "REPO").unwrap();
+        fs::write(home.join(folder).join(".tracked"), "REPO").unwrap();
+    }
+    fs::write(
+        fixture.root.path().join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['pkg']\n",
+            home.join("old").display(),
+            home.display()
+        ),
+    )
+    .unwrap();
+    fixture.assert_command(&["stow", "sync"], true);
+    // The user puts a link of their own where a tracked one was
+    let mine = fixture.root.path().join("users-file");
+    fs::write(&mine, "USER").unwrap();
+    fs::remove_file(home.join(".mine")).unwrap();
+    std::os::unix::fs::symlink(&mine, home.join(".mine")).unwrap();
+
+    let output = fixture.assert_command(&["relocate", "~/old", "~/new", "--dry-run"], true);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("so it is kept"), "{shown}");
+
+    let output = fixture.assert_command(&["relocate", "~/old", "~/new", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("Keeping"), "{shown}");
+    assert_eq!(fs::read_link(home.join(".mine")).unwrap(), mine);
+    assert_eq!(
+        fs::read_link(home.join(".tracked")).unwrap(),
+        home.join("new/pkg/.tracked")
+    );
+
+    // The record follows, so a second move finds the link again
+    fs::create_dir_all(home.join("newer/pkg")).unwrap();
+    fs::write(home.join("newer/pkg/.tracked"), "REPO").unwrap();
+    fixture.assert_command(&["relocate", "~/new", "~/newer", "--yes"], true);
+    assert_eq!(
+        fs::read_link(home.join(".tracked")).unwrap(),
+        home.join("newer/pkg/.tracked")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn relocate_run_twice_does_not_move_links_again() {
+    // A new path that starts with the old one's text, or lies inside it
+    for moved_to in ["dots-new", "dots/archive"] {
+        let fixture = Fixture::new();
+        let home = fixture.root.path().join("home");
+        for folder in ["dots", moved_to, "dots-other"] {
+            fs::create_dir_all(home.join(folder).join("pkg")).unwrap();
+        }
+        for folder in ["dots", moved_to] {
+            fs::write(home.join(folder).join("pkg/.f"), "REPO").unwrap();
+        }
+        fs::write(
+            fixture.root.path().join("config/config.toml"),
+            format!(
+                "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['pkg']\n",
+                home.join("dots").display(),
+                home.display()
+            ),
+        )
+        .unwrap();
+        fixture.assert_command(&["stow", "sync"], true);
+
+        let to = format!("~/{moved_to}");
+        for _ in 0..2 {
+            fixture.assert_command(&["relocate", "~/dots", &to, "--yes"], true);
+            assert_eq!(
+                fs::read_link(home.join(".f")).unwrap(),
+                home.join(moved_to).join("pkg/.f")
+            );
+        }
+    }
+}

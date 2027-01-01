@@ -44,8 +44,20 @@ fn run_with_confirmation(
     let shell_refs = scanner.scan_all()?;
 
     // Load state to find managed symlinks
-    let state = BossaState::load()?;
-    let symlink_refs: Vec<&TrackedSymlink> = state.symlinks.find_by_source_prefix(&from_path);
+    let mut state = BossaState::load()?;
+    let symlink_refs: Vec<TrackedSymlink> = state
+        .symlinks
+        .find_by_source_prefix(&from_path)
+        .into_iter()
+        // Whole path components only: `dots` is not a prefix of `dots-new`. With
+        // the destination inside the old folder, what is there has moved already.
+        .filter(|link| {
+            let source = Path::new(&link.source);
+            source.starts_with(&from_path)
+                && !(to_path.starts_with(&from_path) && source.starts_with(&to_path))
+        })
+        .cloned()
+        .collect();
 
     // Display findings
     println!();
@@ -76,12 +88,24 @@ fn run_with_confirmation(
     if !symlink_refs.is_empty() {
         ui::header(&format!("Managed Symlinks ({})", symlink_refs.len()));
         for s in &symlink_refs {
-            let new_source = s.source.replace(
-                from_path.to_string_lossy().as_ref(),
-                to_path.to_string_lossy().as_ref(),
-            );
+            let new_source = relocated(s, &from_path, &to_path);
             println!("  {} -> {}", s.target, s.source);
-            println!("    {} {} -> {}", "->".cyan(), s.target, new_source);
+            match tracked_link(s, &new_source) {
+                TrackedLink::Moved(current) => println!(
+                    "    {} it points to {}, so it is kept",
+                    "!".yellow(),
+                    current.display()
+                ),
+                TrackedLink::Gone => {
+                    println!("    {} no link there, so nothing changes", "!".yellow());
+                }
+                _ => println!(
+                    "    {} {} -> {}",
+                    "->".cyan(),
+                    s.target,
+                    new_source.display()
+                ),
+            }
             println!();
         }
     }
@@ -141,8 +165,23 @@ fn run_with_confirmation(
     }
 
     // Update managed symlinks
+    let mut recorded = false;
     for s in &symlink_refs {
-        update_symlink(s, &from_path, &to_path, cmd.dry_run)?;
+        let new_source = relocated(s, &from_path, &to_path);
+        if update_symlink(s, &new_source)? {
+            // Keep the record in step, so that the next relocation finds it
+            state.symlinks.remove(&s.target);
+            state.symlinks.add(TrackedSymlink {
+                source: new_source.to_string_lossy().into_owned(),
+                ..s.clone()
+            });
+            recorded = true;
+        }
+    }
+    if recorded {
+        state
+            .save()
+            .context("State recording failed; earlier symlink effects may remain")?;
     }
 
     // Create fallback symlink if requested
@@ -185,36 +224,63 @@ fn update_shell_config(
     Ok(())
 }
 
-fn update_symlink(symlink: &TrackedSymlink, from: &Path, to: &Path, dry_run: bool) -> Result<()> {
-    let target_path = PathBuf::from(&symlink.target);
-    let new_source = PathBuf::from(symlink.source.replace(
-        from.to_string_lossy().as_ref(),
-        to.to_string_lossy().as_ref(),
-    ));
-
-    if dry_run {
-        println!(
-            "  {} Would update {} -> {}",
-            "→".yellow(),
-            target_path.display(),
-            new_source.display()
-        );
-        return Ok(());
+/// Where a tracked link should lead after the move
+fn relocated(symlink: &TrackedSymlink, from: &Path, to: &Path) -> PathBuf {
+    match Path::new(&symlink.source).strip_prefix(from) {
+        Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+        _ => to.to_path_buf(),
     }
+}
 
-    // Remove old symlink and create new one
-    if target_path.is_symlink() {
-        fs::remove_file(&target_path)?;
-        std::os::unix::fs::symlink(&new_source, &target_path)?;
-        println!(
-            "  {} Updated {} -> {}",
-            "✓".green(),
-            target_path.display(),
-            new_source.display()
-        );
+/// What is at the place of a tracked link
+enum TrackedLink {
+    /// The link as it was recorded
+    Recorded,
+    /// Already leading to the new place
+    Relocated,
+    /// A link that leads somewhere else, which is not ours to replace
+    Moved(PathBuf),
+    /// No link
+    Gone,
+}
+
+fn tracked_link(symlink: &TrackedSymlink, new_source: &Path) -> TrackedLink {
+    match fs::read_link(&symlink.target) {
+        Ok(current) if current == Path::new(&symlink.source) => TrackedLink::Recorded,
+        Ok(current) if current == new_source => TrackedLink::Relocated,
+        Ok(current) => TrackedLink::Moved(current),
+        Err(_) => TrackedLink::Gone,
     }
+}
 
-    Ok(())
+/// Point a tracked link at `new_source`. Returns whether it now leads there.
+fn update_symlink(symlink: &TrackedSymlink, new_source: &Path) -> Result<bool> {
+    let target = Path::new(&symlink.target);
+    match tracked_link(symlink, new_source) {
+        TrackedLink::Recorded => {
+            fs::remove_file(target)?;
+            std::os::unix::fs::symlink(new_source, target)?;
+            println!(
+                "  {} Updated {} -> {}",
+                "✓".green(),
+                target.display(),
+                new_source.display()
+            );
+        }
+        TrackedLink::Relocated => {}
+        TrackedLink::Moved(current) => {
+            println!(
+                "  {} Keeping {}: it points to {}, not to {}",
+                "!".yellow(),
+                target.display(),
+                current.display(),
+                symlink.source
+            );
+            return Ok(false);
+        }
+        TrackedLink::Gone => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn create_fallback_symlink(from: &PathBuf, to: &PathBuf) -> Result<()> {
