@@ -119,16 +119,18 @@ fn status() -> Result<()> {
         if bazelrc_path.exists() {
             println!("  {} ~/.bazelrc exists", "✓".green());
             if let Some(output_base) = &bazelrc.output_base {
-                let has_output_base = fs::read_to_string(&bazelrc_path)
-                    .map(|c| c.contains("--output_base"))
-                    .unwrap_or(false);
-                if has_output_base {
-                    println!("    output_base: {output_base}");
-                } else {
-                    println!(
+                match configured_output_base(&read_if_exists(&bazelrc_path)?) {
+                    Some(current) if current == *output_base => {
+                        println!("    output_base: {current}");
+                    }
+                    Some(current) => println!(
+                        "  {} ~/.bazelrc uses output_base {current}, config says {output_base}",
+                        "○".yellow()
+                    ),
+                    None => println!(
                         "  {} output_base not configured in ~/.bazelrc",
                         "○".yellow()
-                    );
+                    ),
                 }
             }
         } else {
@@ -318,11 +320,15 @@ fn apply(dry_run: bool) -> Result<()> {
 
             // Only ever append: the rest of the file belongs to the user.
             let existing = read_if_exists(&bazelrc_path)?;
-            let configured = existing
-                .lines()
-                .any(|l| !l.trim_start().starts_with('#') && l.contains("--output_base"));
-            if configured {
-                println!("  {} ~/.bazelrc already configured", "✓".green());
+            if let Some(current) = configured_output_base(&existing) {
+                if current == output_base {
+                    println!("  {} ~/.bazelrc already configured", "✓".green());
+                } else {
+                    println!(
+                        "  {} ~/.bazelrc keeps its own output_base {current} (config: {output_base})",
+                        "○".yellow()
+                    );
+                }
             } else if dry_run {
                 println!("  {} Would add output_base to ~/.bazelrc", "→".cyan());
             } else {
@@ -404,12 +410,30 @@ fn read_if_exists(path: &Path) -> Result<String> {
     }
 }
 
+/// The `--output_base` that a bazelrc sets, ignoring comments.
+fn configured_output_base(bazelrc: &str) -> Option<&str> {
+    bazelrc
+        .lines()
+        .filter_map(|line| {
+            let code = line.split('#').next().unwrap_or_default();
+            let (_, value) = code.split_once("--output_base")?;
+            value
+                .trim_start_matches(['=', ' ', '\t'])
+                .split_whitespace()
+                .next()
+        })
+        .next_back()
+}
+
 /// Append `lines` to `path`, whose current contents are `existing`.
 fn append_lines(path: &Path, existing: &str, lines: &[String]) -> Result<()> {
-    let separator = if existing.is_empty() || existing.ends_with('\n') {
+    // A blank line, so a line ending in `\` cannot swallow what follows
+    let separator = if existing.is_empty() {
         ""
-    } else {
+    } else if existing.ends_with('\n') {
         "\n"
+    } else {
+        "\n\n"
     };
     fs::OpenOptions::new()
         .create(true)
@@ -431,7 +455,7 @@ fn property_is_set(existing: &str, wanted: &str) -> bool {
         .filter(|line| !line.starts_with(['#', '!']))
         .filter_map(|line| line.split_once(['=', ':']))
         .rfind(|(k, _)| k.trim() == key)
-        .is_some_and(|(_, v)| v.trim() == value)
+        .is_some_and(|(_, v)| v.trim() == value.trim())
 }
 
 /// Audit cache configuration for drift

@@ -2841,3 +2841,43 @@ fn caches_apply_keeps_existing_bazelrc_and_idea_properties_lines() {
     assert_eq!(fs::read_to_string(&bazelrc).unwrap(), first_bazelrc);
     assert_eq!(fs::read_to_string(&properties).unwrap(), first_properties);
 }
+
+#[test]
+#[cfg(unix)]
+fn caches_apply_respects_own_output_base_and_replaces_a_differing_property() {
+    let base = TempDir::new().unwrap();
+    let base = base.path().display();
+    let fixture = caches_fixture(&format!(
+        "[bazelrc]\noutput_base='{base}/bazel'\n[[jetbrains]]\nproduct='Idea'\nsystem_path='{base}/system '\n"
+    ));
+    let home = fixture.root.path().join("home");
+    let bazelrc = home.join(".bazelrc");
+    fs::write(&bazelrc, "startup --output_base=/mine\n").unwrap();
+    let properties = home.join("Library/Application Support/JetBrains/Idea/idea.properties");
+    fs::create_dir_all(properties.parent().unwrap()).unwrap();
+    fs::write(&properties, "idea.system.path=/mine\nidea.list=a,\\\n").unwrap();
+
+    let output = fixture.assert_command(&["caches", "apply"], true);
+    fixture.assert_command(&["caches", "apply"], true);
+
+    assert!(String::from_utf8_lossy(&output.stdout).contains("keeps its own output_base /mine"));
+    assert_eq!(
+        fs::read_to_string(&bazelrc).unwrap(),
+        "startup --output_base=/mine\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&properties).unwrap(),
+        format!(
+            "idea.system.path=/mine\nidea.list=a,\\\n\n# Added by bossa caches\nidea.system.path={base}/system \n"
+        )
+    );
+
+    // A comment that only mentions the option configures nothing.
+    fs::write(&bazelrc, "build --config=ci # not --output_base\n").unwrap();
+    fixture.assert_command(&["caches", "apply"], true);
+    assert!(
+        fs::read_to_string(&bazelrc)
+            .unwrap()
+            .contains(&format!("startup --output_base={base}/bazel\n"))
+    );
+}
