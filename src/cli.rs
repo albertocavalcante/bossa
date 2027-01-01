@@ -968,7 +968,7 @@ pub enum ReconcileStrategy {
     BWins,
     /// Use the file with the most recent mtime
     NewestWins,
-    /// Prompt per-conflict (default)
+    /// Leave files that differ for you to resolve (default)
     Interactive,
 }
 
