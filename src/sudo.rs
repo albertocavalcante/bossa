@@ -272,7 +272,6 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn native_scope_cleanup_uses_only_owned_child_fixtures() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
         struct ChildGuard(std::process::Child);
@@ -297,8 +296,10 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             std::fs::create_dir(&home).unwrap();
             let sudo = bin.join("sudo");
-            std::fs::write(&sudo, include_str!("../tests/fixtures/sudo-state.sh")).unwrap();
-            std::fs::set_permissions(sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_script(
+                &sudo,
+                include_str!("../tests/fixtures/sudo-state.sh"),
+            );
             let trace = root.join("trace");
             let ready = root.join("ready");
             let log = root.join("log");

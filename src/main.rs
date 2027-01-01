@@ -12,6 +12,8 @@ mod scanner;
 mod schema;
 mod state;
 mod sudo;
+#[cfg(all(test, unix))]
+mod test_script;
 mod ui;
 
 use anyhow::Result;

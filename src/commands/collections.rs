@@ -1212,13 +1212,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn written_script_runs_while_other_threads_spawn_processes() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Stops the spawning threads even if the loop below panics.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let _stop = Stop(&done);
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = Command::new("true").status();
+                    }
+                });
+            }
+            for index in 0..200 {
+                let script = temp.path().join(format!("script-{index}"));
+                crate::test_script::write_script(&script, "#!/bin/sh\nexit 0\n");
+                assert!(Command::new(&script).status().unwrap().success());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn network_failure_preserves_partial_and_original_error_without_retry() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         let git = root.join("fake-git");
-        fs::write(&git, "#!/bin/sh\nfor last do :; done\nprintf data > \"$last/partial\"\nprintf 'Connection refused\\n' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_script(
+            &git,
+            "#!/bin/sh\nfor last do :; done\nprintf data > \"$last/partial\"\nprintf 'Connection refused\\n' >&2\nexit 1\n",
+        );
         let repo = CollectionRepo {
             name: "partial".into(),
             url: "local-source".into(),
@@ -1261,12 +1295,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pending_record_blocks_even_a_valid_partial_and_prevents_launch_on_conflict() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         let git = root.join("fake-git");
-        fs::write(&git, "#!/bin/sh\nfor last do :; done\ngit init --quiet \"$last\"\nprintf 'Connection refused\\n' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_script(
+            &git,
+            "#!/bin/sh\nfor last do :; done\ngit init --quiet \"$last\"\nprintf 'Connection refused\\n' >&2\nexit 1\n",
+        );
         let repo = |name: &str| CollectionRepo {
             name: name.into(),
             url: "local-source".into(),
