@@ -21,6 +21,12 @@ use crate::state::{BossaState, TrackedSymlink};
 enum SymlinkState {
     /// Symlink exists and points to correct target
     Correct,
+    /// A linked folder above the target already leads to the source: nothing
+    /// to do, and changing the target would change the source itself
+    LinkedViaFolder,
+    /// A linked folder above the target leads elsewhere inside the source
+    /// tree, which sync and unlink never change
+    InsideSource,
     /// Symlink doesn't exist
     Missing,
     /// Symlink exists but points to wrong target
@@ -128,10 +134,10 @@ fn status() -> Result<()> {
     for op in &ops {
         let stats = package_stats.entry(op.package.clone()).or_default();
         match &op.state {
-            SymlinkState::Correct => stats.linked += 1,
+            SymlinkState::Correct | SymlinkState::LinkedViaFolder => stats.linked += 1,
             SymlinkState::Missing => stats.unlinked += 1,
             SymlinkState::Wrong { .. } => stats.wrong += 1,
-            SymlinkState::Blocked => stats.blocked += 1,
+            SymlinkState::Blocked | SymlinkState::InsideSource => stats.blocked += 1,
         }
     }
 
@@ -262,6 +268,14 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         .filter(|op| matches!(op.state, SymlinkState::Blocked))
         .collect();
 
+    let inside_source: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(op.state, SymlinkState::InsideSource))
+        .collect();
+    for op in &inside_source {
+        print_inside_source_skip(&op.target);
+    }
+
     // Load state for tracking (only if not dry run)
     let mut state = if !dry_run {
         Some(BossaState::load()?)
@@ -285,7 +299,12 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         // Collect correct ops grouped by package
         let correct: Vec<_> = ops
             .iter()
-            .filter(|op| matches!(op.state, SymlinkState::Correct))
+            .filter(|op| {
+                matches!(
+                    op.state,
+                    SymlinkState::Correct | SymlinkState::LinkedViaFolder
+                )
+            })
             .collect();
 
         let has_real_packages =
@@ -364,6 +383,10 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
     println!("{} {} symlinks...", mode, to_create.len() + to_fix.len());
     println!();
 
+    // A link made below can be a folder that a later target goes through
+    let sources = source_trees(&filtered_config);
+    let mut skipped = 0;
+
     // Create missing symlinks
     for op in &to_create {
         println!(
@@ -374,6 +397,11 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         );
 
         if !dry_run {
+            if is_inside_source(&op.target, &sources) {
+                print_inside_source_skip(&op.target);
+                skipped += 1;
+                continue;
+            }
             create_symlink(&op.source, &op.target)?;
             // Track the symlink in state
             if let Some(ref mut s) = state {
@@ -469,7 +497,7 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         println!(
             "{} {} symlinks synced",
             "✓".green(),
-            to_create.len() + to_fix.len()
+            to_create.len() + to_fix.len() - skipped
         );
     }
 
@@ -624,6 +652,17 @@ fn unlink(packages: &[String], dry_run: bool) -> Result<()> {
             "!".yellow(),
             contract_home(&op.target),
             contract_home(&points_to)
+        );
+    }
+
+    for op in ops
+        .iter()
+        .filter(|op| matches!(op.state, SymlinkState::LinkedViaFolder))
+    {
+        println!(
+            "  {} Keeping {}: it is linked through a linked folder",
+            "!".yellow(),
+            contract_home(&op.target)
         );
     }
 
@@ -866,6 +905,7 @@ fn collect_symlink_ops(config: &SymlinksConfig) -> Result<CollectResult> {
     let target_base = expand_path(&config.target);
 
     let mut result = CollectResult::default();
+    let sources = source_trees(config);
 
     for package in &config.packages {
         let package_source = source_base.join(package);
@@ -887,6 +927,7 @@ fn collect_symlink_ops(config: &SymlinksConfig) -> Result<CollectResult> {
             &package_source,
             &package_source,
             &target_base,
+            &sources,
             package,
             &config.ignore,
             &mut result.ops,
@@ -908,6 +949,7 @@ fn walk_package(
     base: &Path,
     current: &Path,
     target_base: &Path,
+    sources: &[PathBuf],
     package: &str,
     ignore: &[String],
     ops: &mut Vec<SymlinkOp>,
@@ -932,7 +974,7 @@ fn walk_package(
 
         if path.is_file() || path.is_symlink() {
             // Check current state
-            let state = check_symlink_state(&path, &target);
+            let state = classify(&path, &target, sources);
             ops.push(SymlinkOp {
                 source: path,
                 target,
@@ -941,11 +983,61 @@ fn walk_package(
             });
         } else if path.is_dir() {
             // Recurse into directories
-            walk_package(base, &path, target_base, package, ignore, ops)?;
+            walk_package(base, &path, target_base, sources, package, ignore, ops)?;
         }
     }
 
     Ok(())
+}
+
+/// The folders that hold the packages' files, with links resolved. A package
+/// folder can itself be a link to somewhere outside the source folder.
+fn source_trees(config: &SymlinksConfig) -> Vec<PathBuf> {
+    let base = expand_path(&config.source);
+    std::iter::once(base.clone())
+        .chain(config.packages.iter().map(|package| base.join(package)))
+        .filter_map(|path| path.canonicalize().ok())
+        .collect()
+}
+
+/// The directory entry `path` names, with links in the folders above it
+/// resolved but not the entry itself. Folders that do not exist yet are kept.
+fn resolved_entry(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let existing = parent.ancestors().find(|folder| folder.exists())?;
+    let missing = parent.strip_prefix(existing).ok()?;
+    let mut entry = existing.canonicalize().ok()?.join(missing);
+    entry.push(path.file_name()?);
+    Some(entry)
+}
+
+/// True if changing `target` would change one of the `sources` trees
+fn is_inside_source(target: &Path, sources: &[PathBuf]) -> bool {
+    resolved_entry(target)
+        .is_some_and(|entry| sources.iter().any(|source| entry.starts_with(source)))
+}
+
+/// The state of `target`, allowing for linked folders above it
+fn classify(source: &Path, target: &Path, sources: &[PathBuf]) -> SymlinkState {
+    if !is_inside_source(target, sources) {
+        return check_symlink_state(source, target);
+    }
+    if resolved_entry(target) == resolved_entry(source) {
+        return SymlinkState::LinkedViaFolder;
+    }
+    match check_symlink_state(source, target) {
+        SymlinkState::Correct => SymlinkState::LinkedViaFolder,
+        _ => SymlinkState::InsideSource,
+    }
+}
+
+/// Say why a target was left alone
+fn print_inside_source_skip(target: &Path) {
+    println!(
+        "{} Skipping {}: a linked folder puts it inside the source tree",
+        "⚠".yellow(),
+        contract_home(target)
+    );
 }
 
 /// Check the current state of a symlink
