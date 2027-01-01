@@ -778,6 +778,23 @@ mod tests {
         }
     }
 
+    /// Writes an executable script from a child process, so that no process
+    /// spawned by another test can hold it open for writing when it runs
+    /// ("Text file busy").
+    fn write_script(path: &std::path::Path, contents: &str) {
+        use std::io::Write;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(contents.as_bytes()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+    }
+
     #[test]
     fn changed_storage_precondition_is_preserved_and_never_becomes_a_success() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -1199,7 +1216,6 @@ mod tests {
 
     #[test]
     fn native_git_timeout_output_limit_and_cancel_retain_partial_destination() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
         for mode in ["timeout", "output", "cancel"] {
             let temp = tempfile::tempdir().unwrap();
@@ -1213,8 +1229,7 @@ mod tests {
                     "exec /bin/sleep 10"
                 }
             );
-            fs::write(&git, script).unwrap();
-            fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+            write_script(&git, &script);
             let destination = root.join("checkout");
             let env = std::iter::once(("PATH".into(), root.clone().into_os_string())).collect();
             let runner = git_runner(SystemRunner::new(env).with_limits(crate::ProcessLimits {

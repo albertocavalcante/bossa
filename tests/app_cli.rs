@@ -1358,10 +1358,7 @@ fn storage_mount_expansion_and_placeholders_match_canonical_intent() {
 #[cfg(unix)]
 impl Fixture {
     fn executable(&self, name: &str, contents: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.root.path().join("bin").join(name);
-        fs::write(&path, contents).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        test_script::write_script(&self.root.path().join("bin").join(name), contents);
     }
 }
 

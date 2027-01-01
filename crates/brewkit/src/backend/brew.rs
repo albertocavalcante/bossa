@@ -677,13 +677,29 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Writes an executable script from a child process, so that no process
+    /// spawned by another test can hold it open for writing when it runs
+    /// ("Text file busy").
+    #[cfg(unix)]
+    fn write_script(path: &std::path::Path, contents: &str) {
+        use std::io::Write;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(contents.as_bytes()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+    }
+
     #[cfg(unix)]
     fn fake_brew(script: &str) -> (tempfile::TempDir, BrewBackend) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("brew");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&path, &format!("#!/bin/sh\n{script}\n"));
         let environment =
             BTreeMap::from([(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]);
         let backend = BrewBackend::with_context(path, dir.path().to_path_buf(), environment);
@@ -694,11 +710,9 @@ mod tests {
     #[test]
     fn injected_context_uses_only_its_path_and_working_directory() {
         let _guard = process_fixture_guard();
-        use std::os::unix::fs::PermissionsExt;
         let (dir, _) = fake_brew("exit 0");
         let code = dir.path().join("code");
-        std::fs::write(&code, "#!/bin/sh\nprintf '%s' \"$PWD\"\n").unwrap();
-        std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&code, "#!/bin/sh\nprintf '%s' \"$PWD\"\n");
         let backend = BrewBackend::with_context(
             dir.path().join("brew"),
             dir.path().to_path_buf(),
@@ -718,7 +732,6 @@ mod tests {
     #[test]
     fn dangling_path_is_not_optional_tool_absence() {
         let _guard = process_fixture_guard();
-        use std::os::unix::fs::PermissionsExt;
         let (dir, _) = fake_brew("exit 0");
         let broken = dir.path().join("broken");
         std::os::unix::fs::symlink(dir.path().join("missing"), &broken).unwrap();
@@ -730,8 +743,7 @@ mod tests {
         );
         assert!(matches!(backend.run_query("mas", &[]), Err(Error::Io(_))));
         let tool = dir.path().join("mas");
-        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&tool, "#!/bin/sh\nexit 0\n");
         let path = std::env::join_paths([broken.as_path(), dir.path()]).unwrap();
         let backend = BrewBackend::with_context(
             dir.path().join("brew"),

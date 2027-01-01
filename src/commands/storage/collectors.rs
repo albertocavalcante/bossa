@@ -305,7 +305,6 @@ mod coverage_tests {
     #[cfg(unix)]
     #[test]
     fn unavailable_xattr_cannot_imply_cloud_or_local() {
-        use std::os::unix::fs::PermissionsExt;
         if std::env::var_os("BOSSA_STORAGE_XATTR_TEST_CHILD").is_some() {
             let stats = collect_icloud_stats();
             assert_eq!(stats.filesystem_coverage, Coverage::Complete);
@@ -322,16 +321,12 @@ mod coverage_tests {
         fs::create_dir_all(&root).unwrap();
         let sparse = fs::File::create(root.join("sparse")).unwrap();
         sparse.set_len(1024 * 1024).unwrap();
-        fs::write(bin.join("which"), b"#!/bin/sh\nexit 0\n").unwrap();
+        crate::test_script::write_script(&bin.join("which"), "#!/bin/sh\nexit 0\n");
         // If invoked, this simulates failed xattr lookup and leaves a marker.
-        fs::write(
-            bin.join("xattr"),
-            b"#!/bin/sh\n: > \"$HOME/xattr-was-called\"\nexit 1\n",
-        )
-        .unwrap();
-        for name in ["which", "xattr"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::test_script::write_script(
+            &bin.join("xattr"),
+            "#!/bin/sh\n: > \"$HOME/xattr-was-called\"\nexit 1\n",
+        );
         let marker = dir.path().join("home/xattr-was-called");
         let control = std::process::Command::new(bin.join("xattr"))
             .env("HOME", dir.path().join("home"))
