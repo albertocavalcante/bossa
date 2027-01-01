@@ -998,11 +998,11 @@ fn clean(_ctx: &Context, collection_name: &str, skip_confirm: bool, dry_run: boo
 
     kept.sort();
     for name in &kept {
-        ui::info(&format!("Keeping {name}: not in the collection"));
+        ui::info(&format!("Keeping {name}: not listed under this name"));
     }
 
     if cloned_repos.is_empty() {
-        ui::info("No cloned repositories found. Nothing to clean.");
+        ui::info("No listed repositories are cloned. Nothing to clean.");
         return Ok(());
     }
 

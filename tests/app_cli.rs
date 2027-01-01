@@ -2938,6 +2938,7 @@ fn collections_clean_keeps_checkouts_the_config_does_not_list() {
 
     let preview = fixture.assert_command(&["collections", "clean", "fixture", "--dry-run"], true);
     assert!(String::from_utf8_lossy(&preview.stdout).contains("Keeping mine"));
+    assert!(collection.join("listed").exists());
     fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
 
     assert!(!collection.join("listed").exists());
