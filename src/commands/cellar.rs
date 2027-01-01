@@ -166,6 +166,10 @@ fn trim_at(
         );
     }
 
+    if !dry_run {
+        sweep_trim_leftovers(local_cellar)?;
+    }
+
     let local_kegs = list_kegs(local_cellar);
     if local_kegs.is_empty() {
         ui::info("No local kegs found — nothing to trim");
@@ -209,9 +213,7 @@ fn trim_at(
             let deps = deps_of(pkg).with_context(|| {
                 format!("Cannot determine dependencies of skipped {pkg} — aborting trim")
             })?;
-            for dep in deps.lines().map(str::trim).filter(|d| !d.is_empty()) {
-                keep_keg(&mut needed, dep);
-            }
+            keep_dependencies(&mut needed, pkg, &deps, local_cellar)?;
         } else {
             verified.push(*pkg);
         }
@@ -234,6 +236,11 @@ fn trim_at(
                 ui::format_size(size)
             );
         } else {
+            // A `brew upgrade` may have run since the check above
+            if let Some(problem) = external_copy_problem(local_cellar, external_cellar, pkg, verify)
+            {
+                bail!("{pkg} changed during trim ({problem}). Run trim again.");
+            }
             unlink(pkg);
             remove_keg(local_cellar, pkg)?;
             println!(
@@ -342,14 +349,14 @@ fn restore(_ctx: &AppContext, pkg: &str) -> Result<()> {
     let config = load_validated_config()?;
     let external = external_cellar_path(&config);
 
-    // Resolve deps so we restore the full dependency tree
-    let deps = resolve_deps_for_restore(pkg, &external)?;
+    // The package first: its dependencies are read from the restored keg
+    restore_single_keg(pkg, &external)?;
 
+    let deps = dependencies_to_restore(pkg, &external, brew_deps)
+        .with_context(|| format!("Restored {pkg}, but not its dependencies"))?;
     for dep in &deps {
         restore_single_keg(dep, &external)?;
     }
-
-    restore_single_keg(pkg, &external)?;
 
     ui::success(&format!("Restored {pkg} (and {} deps)", deps.len()));
     Ok(())
@@ -367,12 +374,10 @@ fn restore_all(_ctx: &AppContext) -> Result<()> {
         return Ok(());
     }
 
-    let local_kegs: BTreeSet<String> = list_kegs(Path::new(LOCAL_CELLAR)).into_iter().collect();
+    // Kegs already present are checked too: they may be partial
     let mut restored = 0u32;
-
     for pkg in &ext_kegs {
-        if !local_kegs.contains(pkg) {
-            restore_single_keg(pkg, &external)?;
+        if restore_single_keg(pkg, &external)? {
             restored += 1;
         }
     }
@@ -579,6 +584,21 @@ fn demote_keg(
     Ok(())
 }
 
+/// Finish removals that an earlier run was interrupted in. Those kegs had
+/// already been verified and moved out of the Cellar.
+fn sweep_trim_leftovers(local_cellar: &Path) -> Result<()> {
+    let Some(parent) = local_cellar.parent() else {
+        return Ok(());
+    };
+    for name in list_kegs(parent) {
+        if name.starts_with(".bossa-trim-") {
+            std::fs::remove_dir_all(parent.join(&name))
+                .with_context(|| format!("Failed to remove leftover {name}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete a keg. It is moved out of the Cellar first, so an interrupted
 /// removal never leaves a partial keg that looks installed.
 fn remove_keg(local_cellar: &Path, pkg: &str) -> Result<()> {
@@ -733,12 +753,9 @@ fn list_kegs(cellar: &Path) -> Vec<String> {
 
 /// Resolve the full keep-local set: user list + transitive deps of each.
 fn resolve_keep_set(config: &CellarConfig) -> Result<BTreeSet<String>> {
-    let names = with_formula_names(
-        &config.local,
-        &list_kegs(Path::new(LOCAL_CELLAR)),
-        brew_formula_name,
-    )?;
-    resolve_keep_set_with(&names, brew_deps)
+    let cellar = Path::new(LOCAL_CELLAR);
+    let names = with_formula_names(&config.local, cellar, brew_formula_name)?;
+    resolve_keep_set_with(&names, cellar, brew_deps)
 }
 
 /// Arguments listing a formula's dependencies. `--installed` must not be used:
@@ -761,17 +778,45 @@ fn brew_formula_name(pkg: &str) -> Result<String> {
         .with_context(|| format!("brew info reported no formula named {pkg}"))
 }
 
-/// Add the real formula name of every keep-list entry that has no keg of its
-/// own name, such as `python` for the keg `python@3.14`.
+/// The installed keg directory that `formula` refers to: one of that name, or
+/// the one Homebrew's `opt` link for an alias or old name points into.
+fn installed_keg(local_cellar: &Path, formula: &str) -> Option<String> {
+    let name = formula.rsplit('/').next().unwrap_or(formula);
+    if local_cellar.join(name).is_dir() {
+        return Some(name.to_string());
+    }
+    let cellar = local_cellar.canonicalize().ok()?;
+    let version = local_cellar
+        .parent()?
+        .join("opt")
+        .join(name)
+        .canonicalize()
+        .ok()?;
+    let keg = version.parent()?;
+    (keg.parent()? == cellar)
+        .then(|| keg.file_name()?.to_str().map(str::to_string))
+        .flatten()
+}
+
+/// Add the real formula name of every keep-list entry that is not installed
+/// under the name given.
 fn with_formula_names(
     local: &[String],
-    kegs: &[String],
+    local_cellar: &Path,
     name_of: impl Fn(&str) -> Result<String>,
 ) -> Result<Vec<String>> {
-    let mut names = local.to_vec();
+    let mut names = Vec::new();
     for pkg in local {
-        let keg = pkg.rsplit('/').next().unwrap_or(pkg);
-        if !kegs.iter().any(|k| k == keg) {
+        // The installed keg wins: an alias such as `python` may have moved on
+        // to a newer formula than the one installed.
+        if let Some(keg) = installed_keg(local_cellar, pkg) {
+            if keg != pkg.rsplit('/').next().unwrap_or(pkg) {
+                names.push(keg);
+                continue;
+            }
+            names.push(pkg.clone());
+        } else {
+            names.push(pkg.clone());
             names.push(name_of(pkg).with_context(|| {
                 format!(
                     "Failed to look up keep-list entry '{pkg}'. \
@@ -789,6 +834,7 @@ fn with_formula_names(
 /// trim remove dependencies of essential packages.
 fn resolve_keep_set_with(
     local: &[String],
+    local_cellar: &Path,
     deps_of: impl Fn(&str) -> Result<String>,
 ) -> Result<BTreeSet<String>> {
     let mut keep = BTreeSet::new();
@@ -802,15 +848,41 @@ fn resolve_keep_set_with(
                  (is it misspelled or no longer installed?)"
             )
         })?;
-        for line in deps.lines() {
-            let dep = line.trim();
-            if !dep.is_empty() {
+        if installed_keg(local_cellar, pkg).is_some() {
+            keep_dependencies(&mut keep, pkg, &deps, local_cellar)?;
+        } else {
+            for dep in dependency_names(&deps) {
                 keep_keg(&mut keep, dep);
             }
         }
     }
 
     Ok(keep)
+}
+
+fn dependency_names(deps: &str) -> impl Iterator<Item = &str> {
+    deps.lines().map(str::trim).filter(|d| !d.is_empty())
+}
+
+/// Keep the kegs behind the dependencies of the installed package `pkg`. A
+/// dependency that cannot be mapped may have been renamed, so it is an error.
+fn keep_dependencies(
+    keep: &mut BTreeSet<String>,
+    pkg: &str,
+    deps: &str,
+    local_cellar: &Path,
+) -> Result<()> {
+    for dep in dependency_names(deps) {
+        keep_keg(keep, dep);
+        let keg = installed_keg(local_cellar, dep).with_context(|| {
+            format!(
+                "Cannot find the installed keg of {dep}, which {pkg} needs. \
+                 Run 'brew missing' and reinstall it before trimming."
+            )
+        })?;
+        keep.insert(keg);
+    }
+    Ok(())
 }
 
 /// Keep a formula under its given name and its keg directory name: tap
@@ -822,50 +894,88 @@ fn keep_keg(keep: &mut BTreeSet<String>, formula: &str) {
     }
 }
 
-/// Resolve dependencies for a package to restore from the external cellar.
-/// Only returns deps that exist in the external cellar and are missing locally.
-fn resolve_deps_for_restore(pkg: &str, external_cellar: &Path) -> Result<Vec<String>> {
-    let ext_kegs: BTreeSet<String> = list_kegs(external_cellar).into_iter().collect();
-    let local_kegs: BTreeSet<String> = list_kegs(Path::new(LOCAL_CELLAR)).into_iter().collect();
+/// Dependencies recorded in the install receipts of a keg, or `None` if no
+/// version of it has a readable record.
+fn receipt_dependencies(keg: &Path) -> Option<BTreeSet<String>> {
+    let mut found = None;
+    for version in list_kegs(keg) {
+        let Ok(text) = std::fs::read(keg.join(version).join("INSTALL_RECEIPT.json")) else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(deps) = receipt["runtime_dependencies"].as_array() else {
+            continue;
+        };
+        let names = found.get_or_insert_with(BTreeSet::new);
+        for dep in deps.iter().filter_map(|d| d["full_name"].as_str()) {
+            keep_keg(names, dep);
+        }
+    }
+    found
+}
 
-    let deps = match brew_deps(pkg) {
-        Ok(output) => {
+/// Dependencies of `pkg` that the external cellar holds. The receipts describe
+/// the versions on the drive; `brew deps` is only the fallback.
+fn dependencies_to_restore(
+    pkg: &str,
+    external_cellar: &Path,
+    deps_of: impl Fn(&str) -> Result<String>,
+) -> Result<Vec<String>> {
+    let deps = match receipt_dependencies(&external_cellar.join(pkg)) {
+        Some(deps) => deps,
+        None => {
             let mut names = BTreeSet::new();
-            for dep in output.lines().map(str::trim).filter(|d| !d.is_empty()) {
+            for dep in dependency_names(&deps_of(pkg)?) {
                 keep_keg(&mut names, dep);
             }
             names
-                .into_iter()
-                .filter(|d| ext_kegs.contains(d) && !local_kegs.contains(d))
-                .collect()
-        }
-        Err(e) => {
-            ui::warn(&format!(
-                "Could not list dependencies of {pkg}, restoring it alone: {e:#}"
-            ));
-            Vec::new()
         }
     };
-
-    Ok(deps)
+    let ext_kegs: BTreeSet<String> = list_kegs(external_cellar).into_iter().collect();
+    Ok(deps.into_iter().filter(|d| ext_kegs.contains(d)).collect())
 }
 
-/// Restore a single keg from external cellar to local, then `brew link`.
-fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<()> {
-    copy_keg_from_external(
-        pkg,
-        external_cellar,
-        Path::new(LOCAL_CELLAR),
-        &mut run_rsync,
-    )?;
+/// Restore a single keg from external cellar to local, then `brew link` it.
+/// Returns whether anything had to be restored.
+fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<bool> {
+    let local_cellar = Path::new(LOCAL_CELLAR);
+    if !copy_keg_from_external(pkg, external_cellar, local_cellar, &mut run_rsync)? {
+        return Ok(false);
+    }
 
     let link_status = runner::run("brew", &["link", "--overwrite", pkg])?;
     if !link_status.success() {
         ui::warn(&format!("brew link {pkg} failed — may need manual linking"));
     }
+    if let Some(marker) = link_marker(local_cellar, pkg)
+        && marker.exists()
+    {
+        std::fs::remove_file(marker)?;
+    }
 
     println!("  {} Restored {}", "✓".green(), pkg);
-    Ok(())
+    Ok(true)
+}
+
+/// Marks a restored keg that still has to be linked.
+fn link_marker(local_cellar: &Path, pkg: &str) -> Option<PathBuf> {
+    Some(local_cellar.parent()?.join(format!(".bossa-link-{pkg}")))
+}
+
+/// Number of files, directories and links below `path`.
+fn count_entries(path: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .filter_map(std::result::Result::ok)
+        .map(|e| {
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            1 + if is_dir { count_entries(&e.path()) } else { 0 }
+        })
+        .sum()
 }
 
 /// Copy `pkg` into `local_cellar`.
@@ -873,21 +983,24 @@ fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<()> {
 /// A new keg goes into a staging directory next to the Cellar and is renamed
 /// into place only when complete, so an interrupted restore never leaves a
 /// partial keg that looks restored. A keg that is already there only gets the
-/// files it is missing.
+/// files it is missing. Returns whether the keg needs linking.
 fn copy_keg_from_external(
     pkg: &str,
     external_cellar: &Path,
     local_cellar: &Path,
     rsync: &mut dyn FnMut(&[String]) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let src_keg = external_cellar.join(pkg);
     if !src_keg.exists() {
         bail!("Package {pkg} not found in external cellar");
     }
 
     let dst_keg = local_cellar.join(pkg);
+    let marker = link_marker(local_cellar, pkg).context("Local Cellar has no parent directory")?;
     if dst_keg.exists() {
-        return complete_keg(&src_keg, &dst_keg, rsync);
+        let before = count_entries(&dst_keg);
+        complete_keg(&src_keg, &dst_keg, rsync)?;
+        return Ok(count_entries(&dst_keg) > before || marker.exists());
     }
 
     let staging = local_cellar
@@ -911,8 +1024,10 @@ fn copy_keg_from_external(
     }
 
     std::fs::create_dir_all(local_cellar)?;
+    std::fs::write(&marker, "")?;
     std::fs::rename(&staging, &dst_keg)
-        .with_context(|| format!("Failed to move restored {pkg} into place"))
+        .with_context(|| format!("Failed to move restored {pkg} into place"))?;
+    Ok(true)
 }
 
 /// Add files missing from an existing keg, as an earlier interrupted restore
@@ -925,7 +1040,12 @@ fn complete_keg(
 ) -> Result<()> {
     let local_versions = list_kegs(dst_keg);
     for version in list_kegs(src_keg) {
-        if local_versions.is_empty() || local_versions.contains(&version) {
+        if !local_versions.is_empty() && !local_versions.contains(&version) {
+            ui::warn(&format!(
+                "Not restoring {}: other versions are installed",
+                src_keg.join(&version).display()
+            ));
+        } else {
             rsync(&[
                 "-a".to_string(),
                 "--ignore-existing".to_string(),
@@ -1333,7 +1453,7 @@ local = ["git", "neovim", "ripgrep"]
         );
         assert!(!local.join("wget").exists());
         assert_eq!(unlinked, vec!["wget"]);
-        assert_eq!(verified.len(), 2);
+        assert_eq!(verified.len(), 3, "kegs are checked again before removal");
         assert_eq!(
             verified[0][verified[0].len() - 2..],
             [
@@ -1358,7 +1478,7 @@ local = ["git", "neovim", "ripgrep"]
         });
 
         result.unwrap();
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 2);
         assert!(!local.join("ffmpeg").exists());
         assert!(ext.join("ffmpeg/7.1").is_dir());
         assert_eq!(unlinked, vec!["ffmpeg"]);
@@ -1489,7 +1609,11 @@ local = ["git", "neovim", "ripgrep"]
             &local,
             &ext,
             false,
-            || resolve_keep_set_with(&["git".to_string()], |_| bail!("brew not found")),
+            || {
+                resolve_keep_set_with(&["git".to_string()], Path::new("/nonexistent"), |_| {
+                    bail!("brew not found")
+                })
+            },
             &|_| Ok(String::new()),
             &mut |_| Ok(String::new()),
             &mut |pkg| unlinked.push(pkg.to_string()),
@@ -1502,7 +1626,7 @@ local = ["git", "neovim", "ripgrep"]
 
     #[test]
     fn test_resolve_keep_set_with_includes_deps() {
-        let keep = resolve_keep_set_with(&["git".to_string()], |pkg| {
+        let keep = resolve_keep_set_with(&["git".to_string()], Path::new("/nonexistent"), |pkg| {
             assert_eq!(pkg, "git");
             Ok("gettext\npcre2\n\n".to_string())
         })
@@ -1516,19 +1640,25 @@ local = ["git", "neovim", "ripgrep"]
 
     #[test]
     fn test_resolve_keep_set_with_propagates_deps_failure() {
-        let err =
-            resolve_keep_set_with(&["git".to_string()], |_| bail!("No such keg")).unwrap_err();
+        let err = resolve_keep_set_with(&["git".to_string()], Path::new("/nonexistent"), |_| {
+            bail!("No such keg")
+        })
+        .unwrap_err();
         assert!(format!("{err:#}").contains("git"), "{err:#}");
     }
 
     #[test]
     fn test_resolve_keep_set_with_error_names_entry_and_suggests_fix() {
-        let err = resolve_keep_set_with(&["git".to_string(), "nosuchpkg".to_string()], |pkg| {
-            if pkg == "nosuchpkg" {
-                bail!("No such keg: /opt/homebrew/Cellar/nosuchpkg")
-            }
-            Ok(String::new())
-        })
+        let err = resolve_keep_set_with(
+            &["git".to_string(), "nosuchpkg".to_string()],
+            Path::new("/nonexistent"),
+            |pkg| {
+                if pkg == "nosuchpkg" {
+                    bail!("No such keg: /opt/homebrew/Cellar/nosuchpkg")
+                }
+                Ok(String::new())
+            },
+        )
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("'nosuchpkg'"), "{msg}");
@@ -1540,9 +1670,11 @@ local = ["git", "neovim", "ripgrep"]
 
     #[test]
     fn test_keep_set_includes_keg_name_of_tap_formulae() {
-        let keep = resolve_keep_set_with(&["hashicorp/tap/terraform".to_string()], |_| {
-            Ok("user/tap/libfoo\n".to_string())
-        })
+        let keep = resolve_keep_set_with(
+            &["hashicorp/tap/terraform".to_string()],
+            Path::new("/nonexistent"),
+            |_| Ok("user/tap/libfoo\n".to_string()),
+        )
         .unwrap();
         assert!(keep.contains("terraform"), "{keep:?}");
         assert!(keep.contains("libfoo"), "{keep:?}");
@@ -1594,19 +1726,47 @@ local = ["git", "neovim", "ripgrep"]
         assert_eq!(brew_deps_args("node"), ["deps", "node"]);
     }
 
+    /// `<prefix>/Cellar` with the kegs, and an `opt` link for each alias.
+    fn brew_prefix(root: &Path, kegs: &[(&str, &str)], aliases: &[(&str, &str)]) -> PathBuf {
+        let cellar = root.join("Cellar");
+        make_kegs(&cellar, kegs);
+        std::fs::create_dir_all(root.join("opt")).unwrap();
+        for (alias, keg) in aliases {
+            std::os::unix::fs::symlink(cellar.join(keg), root.join("opt").join(alias)).unwrap();
+        }
+        cellar
+    }
+
     #[test]
-    fn test_keep_list_alias_protects_the_real_keg() {
-        let names = with_formula_names(
-            &["python".to_string(), "git".to_string()],
-            &["git".to_string(), "python@3.14".to_string()],
-            |pkg| {
-                assert_eq!(pkg, "python");
-                Ok("python@3.14".to_string())
-            },
-        )
+    #[cfg(unix)]
+    fn test_moved_alias_and_renamed_dependency_protect_the_installed_kegs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cellar = brew_prefix(
+            tmp.path(),
+            &[("python@3.14", "3.14"), ("newlib", "2")],
+            &[("python", "python@3.14/3.14"), ("oldlib", "newlib/2")],
+        );
+
+        let names = with_formula_names(&["python".to_string()], &cellar, |_| {
+            panic!("the installed keg decides")
+        })
         .unwrap();
-        let keep = resolve_keep_set_with(&names, |_| Ok(String::new())).unwrap();
+        let keep = resolve_keep_set_with(&names, &cellar, |_| Ok("oldlib\n".to_string())).unwrap();
+
         assert!(keep.contains("python@3.14"), "{keep:?}");
+        assert!(keep.contains("newlib"), "{keep:?}");
+        let err = resolve_keep_set_with(&names, &cellar, |_| Ok("gone\n".to_string()));
+        assert!(format!("{:#}", err.unwrap_err()).contains("gone"));
+    }
+
+    #[test]
+    fn test_keep_list_entry_not_installed_is_looked_up() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let names = with_formula_names(&["python".to_string()], tmp.path(), |_| {
+            Ok("python@3.14".to_string())
+        })
+        .unwrap();
+        assert_eq!(names, ["python", "python@3.14"]);
     }
 
     #[test]
@@ -1614,6 +1774,7 @@ local = ["git", "neovim", "ripgrep"]
         let tmp = tempfile::TempDir::new().unwrap();
         let local = tmp.path().join("local");
         let ext = tmp.path().join("ext");
+        std::fs::create_dir_all(&local).unwrap();
         make_kegs(&local, &[("app", "2"), ("lib", "1")]);
         make_kegs(&ext, &[("app", "1"), ("lib", "1")]);
 
@@ -1711,5 +1872,80 @@ local = ["git", "neovim", "ripgrep"]
         assert_eq!(read("kept"), "local");
         assert_eq!(read("missing"), "external");
         assert!(!local.join("jq/1.6").exists());
+    }
+
+    #[test]
+    fn test_trim_stops_when_a_keg_changes_after_it_was_checked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("jq", "1.7")]);
+        make_kegs(&ext, &[("jq", "1.7")]);
+        let mut calls = 0;
+
+        let (result, unlinked) = run_trim_verified(&local, &ext, false, &[], &mut |_| {
+            calls += 1;
+            if calls == 1 {
+                make_kegs(&local, &[("jq", "1.8")]);
+            }
+            Ok(String::new())
+        });
+
+        result.unwrap_err();
+        assert_eq!(unlinked, Vec::<String>::new());
+        assert!(local.join("jq/1.8").is_dir());
+    }
+
+    #[test]
+    fn test_trim_finishes_an_interrupted_removal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("Cellar");
+        let ext = tmp.path().join("ext");
+        make_kegs(&local, &[("git", "2")]);
+        make_kegs(&ext, &[("git", "2")]);
+        let leftover = tmp.path().join(".bossa-trim-jq/1.7");
+        std::fs::create_dir_all(&leftover).unwrap();
+
+        run_trim(&local, &ext, false, &["git"]).0.unwrap();
+
+        assert!(!tmp.path().join(".bossa-trim-jq").exists());
+    }
+
+    #[test]
+    fn test_restore_reports_when_a_present_keg_needs_work() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        std::fs::create_dir_all(&local).unwrap();
+        make_kegs(&ext, &[("jq", "1.7")]);
+        std::fs::write(ext.join("jq/1.7/jq"), "binary").unwrap();
+        let restore = || copy_keg_from_external("jq", &ext, &local, &mut run_rsync).unwrap();
+
+        // New, then stopped before linking: still to be linked.
+        assert!(restore());
+        assert!(restore());
+        std::fs::remove_file(link_marker(&local, "jq").unwrap()).unwrap();
+        assert!(!restore());
+        std::fs::remove_file(local.join("jq/1.7/jq")).unwrap();
+        assert!(restore());
+    }
+
+    #[test]
+    fn test_restore_dependencies_come_from_the_restored_version() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ext = tmp.path().join("ext");
+        make_kegs(
+            &ext,
+            &[("node", "20"), ("icu4c@78", "78"), ("icu4c@79", "79")],
+        );
+        std::fs::write(
+            ext.join("node/20/INSTALL_RECEIPT.json"),
+            r#"{"runtime_dependencies":[{"full_name":"icu4c@78"}]}"#,
+        )
+        .unwrap();
+
+        let deps = dependencies_to_restore("node", &ext, |_| bail!("not needed")).unwrap();
+        assert_eq!(deps, ["icu4c@78"]);
+        dependencies_to_restore("icu4c@79", &ext, |_| bail!("brew failed")).unwrap_err();
     }
 }
