@@ -611,11 +611,21 @@ fn unlink(packages: &[String], dry_run: bool) -> Result<()> {
         ..
     } = collect_symlink_ops(&filtered_config)?;
 
-    // Only unlink correct symlinks (not missing or blocked)
-    let to_unlink: Vec<_> = ops
+    // Only unlink the links that name the package's own files: any other link
+    // is not ours, even if it ends up at the same file
+    let (to_unlink, kept): (Vec<_>, Vec<_>) = ops
         .iter()
         .filter(|op| matches!(op.state, SymlinkState::Correct | SymlinkState::Wrong { .. }))
-        .collect();
+        .partition(|op| names_source(&op.source, &op.target));
+    for op in &kept {
+        let points_to = fs::read_link(&op.target).unwrap_or_default();
+        println!(
+            "  {} Keeping {}: it points to {}",
+            "!".yellow(),
+            contract_home(&op.target),
+            contract_home(&points_to)
+        );
+    }
 
     if to_unlink.is_empty() {
         print_missing_packages(&missing_packages);
@@ -975,6 +985,21 @@ fn check_symlink_state(source: &Path, target: &Path) -> SymlinkState {
     } else {
         SymlinkState::Blocked
     }
+}
+
+/// True if the link at `target` itself names `source`. Only one step is
+/// followed, so a link to wherever `source` leads is not taken for one to it.
+fn names_source(source: &Path, target: &Path) -> bool {
+    // The directory entry, with links in the folders above it resolved
+    let entry = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+    let (Ok(link), Some(parent)) = (fs::read_link(target), target.parent()) else {
+        return false;
+    };
+    let Some(source) = entry(source) else {
+        return false;
+    };
+    // Through a linked folder the target can be the source entry itself
+    entry(&parent.join(link)) == Some(source.clone()) && entry(target) != Some(source)
 }
 
 /// Create a symlink, ensuring parent directory exists
