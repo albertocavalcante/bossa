@@ -1,7 +1,7 @@
 //! Homebrew cellar warehousing on external SSD.
 //!
-//! Mirrors the local Homebrew Cellar to an external drive via rsync,
-//! then trims non-essential packages locally to save internal SSD space.
+//! Copies the local Homebrew Cellar to an external drive via rsync (adding
+//! only, never deleting), then trims non-essential packages locally to save internal SSD space.
 //! Packages can be restored on demand.
 
 use anyhow::{Result, bail};
@@ -106,8 +106,6 @@ fn stash_to(
         bail!("Local Cellar not found at {}", local_cellar.display());
     }
 
-    ensure_safe_to_stash(local_cellar, external_cellar)?;
-
     if !dry_run {
         std::fs::create_dir_all(external_cellar)?;
     }
@@ -123,21 +121,6 @@ fn stash_to(
         rsync_stash(local_caskroom, external_caskroom, dry_run, rsync)?;
     }
 
-    Ok(())
-}
-
-/// Refuse to stash when the local Cellar is empty but the external one is
-/// not: that usually means the wrong Cellar or a fresh machine, and there is
-/// nothing useful to copy.
-fn ensure_safe_to_stash(local_cellar: &Path, external_cellar: &Path) -> Result<()> {
-    if list_kegs(local_cellar).is_empty() && !list_kegs(external_cellar).is_empty() {
-        bail!(
-            "Local Cellar at {} is empty but external cellar at {} is not.\n\
-             Refusing to stash. Use 'bossa cellar restore --all' to restore packages instead.",
-            local_cellar.display(),
-            external_cellar.display()
-        );
-    }
     Ok(())
 }
 
@@ -844,30 +827,27 @@ local = ["git", "neovim", "ripgrep"]
     }
 
     #[test]
-    fn test_stash_to_refuses_when_local_empty_and_external_not() {
+    fn test_stash_to_empty_local_keeps_external_and_copies_caskroom() {
         let tmp = tempfile::TempDir::new().unwrap();
         let local = tmp.path().join("local/Cellar");
+        let caskroom = tmp.path().join("local/Caskroom");
         let ext = tmp.path().join("ext/Cellar");
         std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(caskroom.join("app")).unwrap();
         make_kegs(&ext, &[("ffmpeg", "7.1")]);
 
-        let mut called = false;
-        let err = stash_to(
+        stash_to(
             &local,
-            &tmp.path().join("local/Caskroom"),
+            &caskroom,
             &ext,
             &tmp.path().join("ext/Caskroom"),
             false,
-            &mut |_| {
-                called = true;
-                Ok(())
-            },
+            &mut run_rsync,
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert!(err.to_string().contains("Refusing to stash"), "{err}");
-        assert!(!called, "rsync must not run");
         assert!(ext.join("ffmpeg/7.1").is_dir());
+        assert!(tmp.path().join("ext/Caskroom/app").is_dir());
     }
 
     #[test]

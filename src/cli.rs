@@ -410,7 +410,7 @@ pub enum CellarCommand {
     /// Create cellar directory structure on external drive
     Init,
 
-    /// Mirror local Homebrew Cellar to external drive (rsync)
+    /// Copy local Homebrew Cellar to external drive (rsync, never deletes)
     Stash {
         /// Preview what would be synced without doing it
         #[arg(long, short = 'n')]
