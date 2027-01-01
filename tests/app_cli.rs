@@ -3030,13 +3030,111 @@ fn collections_clean_deletes_only_clones_that_lose_nothing() {
     });
     for reason in [
         "uncommitted changes",
-        "commits that no remote has",
+        "commits that the remote does not have",
         "linked worktrees",
-        "origin is not",
+        "no remote of it has the configured URL",
         "another repository",
     ] {
         assert!(shown.contains(reason), "{reason}: {shown}");
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_keeps_work_that_status_does_not_show() {
+    let names = ["marked", "reset", "tagged", "bare", "submodule"];
+    let (fixture, collection) = cloned_collection(&names);
+    let git = |name: &str, args: &[&str]| {
+        let path = collection.join(name);
+        let mut all = vec!["-C", path.to_str().unwrap()];
+        all.extend(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        all.extend(["-c", "protocol.file.allow=always"]);
+        all.extend(args);
+        fixture.git(&all);
+    };
+    git("marked", &["update-index", "--skip-worktree", ".gitignore"]);
+    fs::write(collection.join("marked/.gitignore"), "local\n").unwrap();
+    commit(&fixture, &collection.join("reset"));
+    git("reset", &["reset", "-q", "--hard", "HEAD~1"]);
+    git("tagged", &["tag", "-a", "-m", "note", "mine"]);
+    fs::create_dir_all(collection.join("bare/ignored")).unwrap();
+    git("bare", &["init", "-q", "--bare", "ignored/kept.git"]);
+    // A commit in a submodule that is then removed from the working tree
+    let remote = fixture.root.path().join("remote.git");
+    git(
+        "submodule",
+        &["submodule", "add", "-q", remote.to_str().unwrap(), "sub"],
+    );
+    git("submodule", &["commit", "-q", "-m", "add"]);
+    git("submodule", &["push", "-q", "origin", "main"]);
+    commit(&fixture, &collection.join("submodule/sub"));
+    git("submodule", &["submodule", "deinit", "-q", "-f", "sub"]);
+
+    let output = fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let mut kept = names.to_vec();
+    kept.sort_unstable();
+    assert_eq!(entry_names(&collection), kept, "{shown}");
+    for reason in [
+        "told not to check",
+        "only the reflog",
+        "tags that the remote does not have",
+        "another repository",
+        ".git/modules/sub",
+    ] {
+        assert!(shown.contains(reason), "{reason}: {shown}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_deletes_clones_the_remote_can_give_back() {
+    let (fixture, collection) = cloned_collection(&["behind", "renamed"]);
+    let root = fixture.root.path();
+    let remote = root.join("remote.git");
+    let seed = root.join("seed");
+    let seed_git = |args: &[&str]| {
+        let mut all = vec!["-C", seed.to_str().unwrap()];
+        all.extend(args);
+        fixture.git(&all);
+    };
+    // A release tag on a commit that no branch has
+    seed_git(&["checkout", "-q", "-b", "release"]);
+    commit(&fixture, &seed);
+    seed_git(&["tag", "v1"]);
+    seed_git(&["push", "-q", remote.to_str().unwrap(), "v1"]);
+    let renamed = collection.join("renamed");
+    fixture.git(&["-C", renamed.to_str().unwrap(), "fetch", "-q", "--tags"]);
+    fixture.git(&[
+        "-C",
+        renamed.to_str().unwrap(),
+        "remote",
+        "rename",
+        "origin",
+        "up",
+    ]);
+    // The remote moves on after the clone
+    seed_git(&["checkout", "-q", "main"]);
+    commit(&fixture, &seed);
+    seed_git(&["push", "-q", remote.to_str().unwrap(), "main"]);
+
+    fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    assert_eq!(entry_names(&collection), [] as [String; 0]);
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_keeps_clones_it_cannot_compare() {
+    let (fixture, collection) = cloned_collection(&["gone"]);
+    fs::remove_dir_all(fixture.root.path().join("remote.git")).unwrap();
+
+    let output = fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("cannot be reached"), "{shown}");
+    assert_eq!(entry_names(&collection), ["gone"]);
 }
 
 #[test]
