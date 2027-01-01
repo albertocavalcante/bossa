@@ -260,12 +260,15 @@ jobs:
             echo "No assets to release"
           fi
 
+      - name: Verify nightly Homebrew assets
+        run: bash tools/scripts/check-nightly-assets.sh release-assets
+
       - name: Generate release notes
         if: steps.assets.outputs.exists == 'true'
         id: notes
         uses: albertocavalcante/actions/release-notes@9a91e672159e2d4d806bce6fca6199ec65852947 # main (untagged commit; no version tag)
         with:
-          version: nightly-${{ needs.check-changes.outputs.short_sha }}
+          version: nightly
           assets-dir: release-assets
           project-name: bossa
           project-description: "Unified CLI for managing dev environments"
