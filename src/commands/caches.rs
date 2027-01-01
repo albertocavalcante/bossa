@@ -191,7 +191,8 @@ fn apply(dry_run: bool) -> Result<()> {
     println!();
     println!("{}", "Symlinks:".bold());
 
-    // Moves that could not be made; everything else is still applied
+    // Refused moves; everything else is still applied. A move that fails part
+    // way stops the run, since the drive may be full or gone.
     let mut failed: Vec<String> = Vec::new();
     for symlink in &config.symlinks {
         let source = config.expand_source(&symlink.source);
@@ -225,11 +226,12 @@ fn apply(dry_run: bool) -> Result<()> {
                     // If source exists and is not a symlink, move it
                     if source.exists() && !source.is_symlink() {
                         println!("    Moving {} to {}", source.display(), target.display());
-                        if let Err(e) = move_into_place(&source, &target) {
+                        if let Err(e) = check_move_target(&source, &target) {
                             ui::warn(&format!("{e:#}"));
                             failed.push(symlink.name.clone());
                             continue;
                         }
+                        move_into_place(&source, &target)?;
                     }
 
                     // Create symlink
@@ -278,11 +280,12 @@ fn apply(dry_run: bool) -> Result<()> {
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    if let Err(e) = move_into_place(&source, &target) {
+                    if let Err(e) = check_move_target(&source, &target) {
                         ui::warn(&format!("{e:#}"));
                         failed.push(symlink.name.clone());
                         continue;
                     }
+                    move_into_place(&source, &target)?;
                     // Create symlink
                     unix_fs::symlink(&target, &source)?;
                     // Track in unified symlink inventory
