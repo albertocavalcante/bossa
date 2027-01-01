@@ -519,15 +519,22 @@ impl Manifest {
                 )?;
                 let keep_meta = fs::metadata(&keeper_path)?;
                 let candidate_meta = fs::metadata(&candidate_path)?;
-                if keeper_path == candidate_path
-                    || (keep_meta.dev() == candidate_meta.dev()
-                        && keep_meta.ino() == candidate_meta.ino())
-                {
+                if keeper_path == candidate_path {
                     return Err(Error::Stale);
+                }
+                // A hard link to the kept file is the same file: removing it
+                // would free nothing
+                if keep_meta.dev() == candidate_meta.dev()
+                    && keep_meta.ino() == candidate_meta.ino()
+                {
+                    continue;
                 }
                 fs::remove_file(candidate_path)?;
                 count += 1;
-                bytes += group.size_each;
+                // The content stays on disk while another link to it does
+                if candidate_meta.nlink() == 1 {
+                    bytes += group.size_each;
+                }
             }
         }
         tx.commit()?;
@@ -706,6 +713,37 @@ mod tests {
         fn on_file(&mut self, _: &Path, _: u64) {}
         fn on_file_complete(&mut self, _: bool) {}
         fn on_complete(&mut self, _: &ScanResult) {}
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hard_links_do_not_stop_duplicate_deletion() {
+        let (_temp, root, db) = fixture();
+        fs::write(root.join("a"), "same").unwrap();
+        fs::hard_link(root.join("a"), root.join("b")).unwrap();
+        fs::write(root.join("c"), "same").unwrap();
+        // A second group whose two extra copies are linked to each other
+        fs::write(root.join("d"), "other").unwrap();
+        fs::write(root.join("e"), "other").unwrap();
+        fs::hard_link(root.join("e"), root.join("f")).unwrap();
+        let store = Manifest::open_for_root(&db, &root).unwrap();
+        store.scan(&root, false, &mut NoProgress).unwrap();
+        let groups = store.find_duplicates(0).unwrap();
+
+        let (count, bytes) = store.delete_duplicates(&root, &groups).unwrap();
+
+        // `c`, `e` and `f` go; the link `b` to the kept `a` stays
+        assert_eq!((count, bytes), (3, 4 + 5));
+        for (name, present) in [
+            ("a", true),
+            ("b", true),
+            ("c", false),
+            ("d", true),
+            ("e", false),
+            ("f", false),
+        ] {
+            assert_eq!(root.join(name).exists(), present, "{name}");
+        }
     }
 
     #[test]
