@@ -2886,7 +2886,9 @@ fn caches_apply_respects_own_output_base_and_replaces_a_differing_property() {
 #[test]
 #[cfg(unix)]
 fn caches_apply_moves_into_an_empty_target_and_refuses_a_used_one() {
-    let fixture = caches_fixture("[[symlinks]]\nname='npm'\nsource='~/.npm'\ntarget='npm'\n");
+    let fixture = caches_fixture(
+        "[[symlinks]]\nname='npm'\nsource='~/.npm'\ntarget='npm'\n[[symlinks]]\nname='pip'\nsource='~/.pip'\ntarget='pip'\n",
+    );
     let root = fixture.root.path();
     // The mover is the system one, so the fixture PATH needs it.
     std::os::unix::fs::symlink("/bin/mv", root.join("bin/mv")).unwrap();
@@ -2898,7 +2900,13 @@ fn caches_apply_moves_into_an_empty_target_and_refuses_a_used_one() {
     fs::create_dir_all(&target).unwrap();
     fs::write(target.join("theirs"), "other").unwrap();
 
+    let preview = fixture.assert_command(&["caches", "apply", "--dry-run"], true);
+    assert!(!String::from_utf8_lossy(&preview.stdout).contains("Would move and symlink"));
+
     fixture.assert_command(&["caches", "apply"], false);
+    // The refused cache does not stop the ones after it.
+    assert!(root.join("home/.pip").is_symlink());
+    assert_eq!(fs::read_to_string(target.join("theirs")).unwrap(), "other");
     assert!(!source.is_symlink());
     assert!(source.join("entry").exists());
     assert!(!target.join(".npm").exists());
