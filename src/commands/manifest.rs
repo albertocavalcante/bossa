@@ -301,6 +301,7 @@ fn delete_duplicates(
     println!();
     ui::warn("Interactive deletion mode:");
     println!("  For each group, the first file (★) is kept, others (✗) are deleted.");
+    println!("  Hard links to the kept file are left in place: removing one frees nothing.");
     println!();
 
     print!("  Type 'delete duplicates' to confirm: ");
