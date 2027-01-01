@@ -2797,3 +2797,47 @@ fn old_npm_record_without_an_owner_leaves_the_file_and_says_so() {
     assert!(root.join("bin/mytool").exists());
     assert!(!recorded_tools(&fixture).contains("mytool"));
 }
+
+#[cfg(unix)]
+fn caches_fixture(extra: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir(root.join("drive")).unwrap();
+    fs::write(
+        root.join("config/caches.toml"),
+        format!(
+            "[external_drive]\nname='fixture'\nmount_point='{}'\n{extra}",
+            root.join("drive").display()
+        ),
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+#[cfg(unix)]
+fn caches_apply_keeps_existing_bazelrc_and_idea_properties_lines() {
+    let base = TempDir::new().unwrap();
+    let base = base.path().display();
+    let fixture = caches_fixture(&format!(
+        "[bazelrc]\noutput_base='{base}/bazel'\n[[jetbrains]]\nproduct='Idea'\nsystem_path='{base}/system'\n"
+    ));
+    let home = fixture.root.path().join("home");
+    let bazelrc = home.join(".bazelrc");
+    fs::write(&bazelrc, "# --output_base=old\nbuild --config=ci").unwrap();
+    let properties = home.join("Library/Application Support/JetBrains/Idea/idea.properties");
+    fs::create_dir_all(properties.parent().unwrap()).unwrap();
+    fs::write(&properties, "idea.max.intellisense.filesize=9000\n").unwrap();
+
+    fixture.assert_command(&["caches", "apply"], true);
+    let first_bazelrc = fs::read_to_string(&bazelrc).unwrap();
+    let first_properties = fs::read_to_string(&properties).unwrap();
+    fixture.assert_command(&["caches", "apply"], true);
+
+    assert!(first_bazelrc.starts_with("# --output_base=old\nbuild --config=ci\n"));
+    assert!(first_bazelrc.contains(&format!("\nstartup --output_base={base}/bazel\n")));
+    assert!(first_properties.starts_with("idea.max.intellisense.filesize=9000\n"));
+    assert!(first_properties.contains(&format!("\nidea.system.path={base}/system\n")));
+    assert_eq!(fs::read_to_string(&bazelrc).unwrap(), first_bazelrc);
+    assert_eq!(fs::read_to_string(&properties).unwrap(), first_properties);
+}

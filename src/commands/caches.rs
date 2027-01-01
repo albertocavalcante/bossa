@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use colored::Colorize;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs as unix_fs;
 use std::path::Path;
 
@@ -305,13 +306,6 @@ fn apply(dry_run: bool) -> Result<()> {
         println!("{}", "Bazel:".bold());
         if let Some(output_base) = &bazelrc.output_base {
             let bazelrc_path = home_dir()?.join(".bazelrc");
-            let content = format!(
-                "# User-level Bazel configuration\n\
-                 # Managed by bossa caches\n\n\
-                 # Store output base on external drive to save internal SSD space\n\
-                 startup --output_base={output_base}\n"
-            );
-
             // Create output_base dir
             let output_base_path = Path::new(output_base);
             if !output_base_path.exists() {
@@ -322,23 +316,26 @@ fn apply(dry_run: bool) -> Result<()> {
                 }
             }
 
-            if dry_run {
-                println!("  {} Would write ~/.bazelrc", "→".cyan());
+            // Only ever append: the rest of the file belongs to the user.
+            let existing = read_if_exists(&bazelrc_path)?;
+            let configured = existing
+                .lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains("--output_base"));
+            if configured {
+                println!("  {} ~/.bazelrc already configured", "✓".green());
+            } else if dry_run {
+                println!("  {} Would add output_base to ~/.bazelrc", "→".cyan());
             } else {
-                // Check if we should update
-                let should_write = if bazelrc_path.exists() {
-                    let existing = fs::read_to_string(&bazelrc_path)?;
-                    !existing.contains("--output_base")
-                } else {
-                    true
-                };
-
-                if should_write {
-                    fs::write(&bazelrc_path, content)?;
-                    println!("  {} ~/.bazelrc configured", "✓".green());
-                } else {
-                    println!("  {} ~/.bazelrc already configured", "✓".green());
-                }
+                append_lines(
+                    &bazelrc_path,
+                    &existing,
+                    &[
+                        "# Added by bossa caches: keep the output base on the external drive"
+                            .to_string(),
+                        format!("startup --output_base={output_base}"),
+                    ],
+                )?;
+                println!("  {} ~/.bazelrc configured", "✓".green());
             }
         }
     }
@@ -369,18 +366,18 @@ fn apply(dry_run: bool) -> Result<()> {
             }
 
             if !lines.is_empty() {
-                let content = format!(
-                    "# JetBrains IDE configuration\n\
-                     # Managed by bossa caches\n\n\
-                     {}\n",
-                    lines.join("\n")
-                );
+                // Only ever append; the last value of a property wins.
+                let existing = read_if_exists(&props_path)?;
+                lines.retain(|line| !property_is_set(&existing, line));
 
-                if dry_run {
-                    println!("  {} Would write {}", "→".cyan(), props_path.display());
+                if lines.is_empty() {
+                    println!("  {} {} already configured", "✓".green(), jb.product);
+                } else if dry_run {
+                    println!("  {} Would add to {}", "→".cyan(), props_path.display());
                 } else {
                     fs::create_dir_all(&props_dir)?;
-                    fs::write(&props_path, content)?;
+                    lines.insert(0, "# Added by bossa caches".to_string());
+                    append_lines(&props_path, &existing, &lines)?;
                     println!("  {} {} configured", "✓".green(), jb.product);
                 }
             }
@@ -396,6 +393,45 @@ fn apply(dry_run: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Contents of a text file, or nothing if it does not exist yet.
+fn read_if_exists(path: &Path) -> Result<String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+/// Append `lines` to `path`, whose current contents are `existing`.
+fn append_lines(path: &Path, existing: &str, lines: &[String]) -> Result<()> {
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{separator}{}", lines.join("\n")))
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Whether the effective value in a properties file already matches the
+/// `key=value` in `wanted`.
+fn property_is_set(existing: &str, wanted: &str) -> bool {
+    let Some((key, value)) = wanted.split_once('=') else {
+        return false;
+    };
+    existing
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with(['#', '!']))
+        .filter_map(|line| line.split_once(['=', ':']))
+        .rfind(|(k, _)| k.trim() == key)
+        .is_some_and(|(_, v)| v.trim() == value)
 }
 
 /// Audit cache configuration for drift
