@@ -170,7 +170,7 @@ fn trim_at(
         sweep_trim_leftovers(local_cellar)?;
     }
 
-    let local_kegs = list_kegs(local_cellar);
+    let local_kegs = list_racks(local_cellar);
     if local_kegs.is_empty() {
         ui::info("No local kegs found — nothing to trim");
         return Ok(());
@@ -428,7 +428,7 @@ fn status(_ctx: &AppContext) -> Result<()> {
     }
 
     let external = external_cellar_path(&config);
-    let local_kegs: BTreeSet<String> = list_kegs(Path::new(LOCAL_CELLAR)).into_iter().collect();
+    let local_kegs: BTreeSet<String> = list_racks(Path::new(LOCAL_CELLAR)).into_iter().collect();
     let ext_kegs: BTreeSet<String> = list_kegs(&external).into_iter().collect();
 
     let both: BTreeSet<&String> = local_kegs.intersection(&ext_kegs).collect();
@@ -576,7 +576,12 @@ fn demote_keg(
     verify: &mut dyn FnMut(&[String]) -> Result<String>,
     unlink: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    if !local_cellar.join(pkg).exists() || !external_cellar.join(pkg).exists() {
+    // An alias or old name stands for the installed package.
+    let Some(pkg) = installed_keg(local_cellar, pkg) else {
+        return Ok(());
+    };
+    let pkg = pkg.as_str();
+    if !external_cellar.join(pkg).exists() {
         return Ok(());
     }
     let keep = keep_set().context("Cannot determine packages to keep — not trimming")?;
@@ -793,20 +798,34 @@ fn brew_formula_name(pkg: &str) -> Result<String> {
 /// the one Homebrew's `opt` link for an alias or old name points into.
 fn installed_keg(local_cellar: &Path, formula: &str) -> Option<String> {
     let name = formula.rsplit('/').next().unwrap_or(formula);
-    if local_cellar.join(name).is_dir() {
-        return Some(name.to_string());
-    }
     let cellar = local_cellar.canonicalize().ok()?;
+    let keg_name = |keg: &Path| {
+        (keg.parent()? == cellar)
+            .then(|| keg.file_name()?.to_str().map(str::to_string))
+            .flatten()
+    };
+    let rack = local_cellar.join(name);
+    if rack.is_dir() {
+        // A renamed formula leaves `Cellar/<old>` linked to the new one, and a
+        // name in the wrong case also resolves on a case-insensitive volume.
+        let real = rack.canonicalize().ok()?;
+        return keg_name(&real).or_else(|| Some(name.to_string()));
+    }
     let version = local_cellar
         .parent()?
         .join("opt")
         .join(name)
         .canonicalize()
         .ok()?;
-    let keg = version.parent()?;
-    (keg.parent()? == cellar)
-        .then(|| keg.file_name()?.to_str().map(str::to_string))
-        .flatten()
+    keg_name(version.parent()?)
+}
+
+/// Installed packages. As in Homebrew, a linked directory in the Cellar is only
+/// another name for a package, not a package of its own.
+fn list_racks(local_cellar: &Path) -> Vec<String> {
+    let mut names = list_kegs(local_cellar);
+    names.retain(|name| !local_cellar.join(name).is_symlink());
+    names
 }
 
 /// Add the real formula name of every keep-list entry that is not installed
@@ -1779,6 +1798,64 @@ local = ["git", "neovim", "ripgrep"]
         assert!(keep.contains("newlib"), "{keep:?}");
         let err = resolve_keep_set_with(&names, &cellar, |_| Ok("gone\n".to_string()));
         assert!(format!("{:#}", err.unwrap_err()).contains("gone"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_renamed_rack_link_is_another_name_not_a_package() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cellar = brew_prefix(tmp.path(), &[("app", "1"), ("newlib", "2")], &[]);
+        std::os::unix::fs::symlink("newlib", cellar.join("oldlib")).unwrap();
+
+        assert_eq!(list_racks(&cellar), ["app", "newlib"]);
+        let keep = resolve_keep_set_with(&["app".to_string()], &cellar, |pkg| {
+            Ok(if pkg == "app" {
+                "oldlib\n".to_string()
+            } else {
+                String::new()
+            })
+        })
+        .unwrap();
+        assert!(keep.contains("newlib"), "{keep:?}");
+        let names = with_formula_names(&["oldlib".to_string()], &cellar, |_| {
+            panic!("the installed keg decides")
+        })
+        .unwrap();
+        assert!(names.contains(&"newlib".to_string()), "{names:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_demoting_an_old_name_respects_the_kept_package() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cellar = brew_prefix(tmp.path(), &[("newlib", "2")], &[]);
+        std::os::unix::fs::symlink("newlib", cellar.join("oldlib")).unwrap();
+        let external = tmp.path().join("external");
+        make_kegs(&external, &[("newlib", "2"), ("oldlib", "2")]);
+
+        demote_keg(
+            &cellar,
+            &external,
+            "oldlib",
+            || Ok(BTreeSet::from(["newlib".to_string()])),
+            &mut |_| Ok(String::new()),
+            &mut |pkg| panic!("unlinked {pkg}"),
+        )
+        .unwrap();
+
+        assert!(cellar.join("newlib/2").is_dir());
+        assert!(cellar.join("oldlib").is_symlink());
+    }
+
+    #[test]
+    fn test_wrong_case_name_finds_the_installed_keg() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cellar = tmp.path().join("Cellar");
+        make_kegs(&cellar, &[("git", "2")]);
+        // Only a case-insensitive volume resolves the other spelling at all.
+        if cellar.join("Git").is_dir() {
+            assert_eq!(installed_keg(&cellar, "Git").as_deref(), Some("git"));
+        }
     }
 
     #[test]
