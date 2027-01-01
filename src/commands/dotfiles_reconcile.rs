@@ -189,9 +189,9 @@ pub fn reconcile(
         match winner(strategy, edited_at_target, &a, &b, &deployed) {
             Ok(side) => {
                 let (from, label) = match side {
-                    Side::A => (&a, "from A"),
-                    Side::B => (&b, "from B"),
-                    Side::Target => (&deployed, "from target"),
+                    Side::A => (&a, "A → B and target"),
+                    Side::B => (&b, "B → A and target"),
+                    Side::Target => (&deployed, "target → A and B"),
                 };
                 println!(
                     "  {} {} ({})",
@@ -217,6 +217,9 @@ pub fn reconcile(
     }
 
     println!();
+    if left > 0 {
+        println!("{} {left} files left different", "⚠".yellow());
+    }
     if dry_run {
         println!(
             "{}",
@@ -224,9 +227,6 @@ pub fn reconcile(
         );
     } else {
         println!("{} {copied} files reconciled", "✓".green());
-        if left > 0 {
-            println!("{} {left} files left different", "⚠".yellow());
-        }
     }
 
     Ok(())
@@ -581,7 +581,12 @@ fn build_full_report_filtered(
         let tree_b = hash_tree(&b_dir, &ignore)?;
         let tree_target = hash_tree(&t_dir, &ignore)?;
 
-        let report = build_report(&tree_a, &tree_b, &tree_target);
+        let mut report = build_report(&tree_a, &tree_b, &tree_target);
+        // When the target folder is a link into a source, a backup made at the
+        // target also appears there; it is not a file to copy
+        let stray = |entry: &FileEntry| is_backup_of_any(&entry.relative_path, &tree_target);
+        report.only_a.retain(|entry| !stray(entry));
+        report.only_b.retain(|entry| !stray(entry));
 
         // Prefix all paths with the package name
         let prefix = |entries: Vec<FileEntry>, pkg: &str| -> Vec<FileEntry> {
@@ -1168,10 +1173,20 @@ fn winner(
         ReconcileStrategy::BWins if b.is_file() => Ok(Side::B),
         ReconcileStrategy::BWins => Err("skipped: B-wins and not in B"),
         ReconcileStrategy::NewestWins => {
+            // A target that still matches a source was not edited there: its
+            // time is only when it was deployed
+            let edited = fs::read(target).is_ok_and(|content| {
+                [a, b]
+                    .iter()
+                    .all(|source| !fs::read(source).is_ok_and(|other| other == content))
+            });
             // Ties go to A, then B
             let mut newest = None;
             for (side, path) in [(Side::A, a), (Side::B, b), (Side::Target, target)] {
-                if path.is_file() && newest.is_none_or(|(_, best)| is_newer(path, best)) {
+                if (side != Side::Target || edited)
+                    && path.is_file()
+                    && newest.is_none_or(|(_, best)| is_newer(path, best))
+                {
                     newest = Some((side, path));
                 }
             }

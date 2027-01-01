@@ -3124,3 +3124,55 @@ fn reconcile_newest_wins_counts_the_target() {
 
     assert_eq!(read_all(&paths), ["newer"; 3]);
 }
+
+#[test]
+#[cfg(unix)]
+fn reconcile_newest_wins_ignores_the_time_of_an_unedited_target() {
+    let (fixture, paths) = reconcile_fixture(["old", "edit in b", "old"]);
+    let now = std::time::SystemTime::now();
+    // Deployed last, so newer than the edit made in B
+    for (path, age) in paths.iter().zip([7200, 3600, 0]) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(age))
+            .unwrap();
+    }
+
+    fixture.assert_command(
+        &["dotfiles", "reconcile", "--strategy", "newest-wins"],
+        true,
+    );
+
+    assert_eq!(read_all(&paths), ["edit in b"; 3]);
+}
+
+#[test]
+#[cfg(unix)]
+fn reconcile_backs_up_a_target_linked_to_the_losing_source() {
+    let (fixture, paths) = reconcile_fixture(["a", "b", "unused"]);
+    fs::remove_file(&paths[2]).unwrap();
+    std::os::unix::fs::symlink(&paths[1], &paths[2]).unwrap();
+
+    fixture.assert_command(&["dotfiles", "reconcile", "--strategy", "a-wins"], true);
+
+    assert_eq!(read_all(&paths), ["a"; 3]);
+    let backup = paths[2].with_file_name("rc.bak");
+    assert_eq!(fs::read_to_string(backup).unwrap(), "b");
+}
+
+#[test]
+#[cfg(unix)]
+fn reconcile_leaves_backups_in_a_folded_source_alone() {
+    let (fixture, paths) = reconcile_fixture(["a", "b", "unused"]);
+    let folder = paths[2].parent().unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    std::os::unix::fs::symlink(paths[0].parent().unwrap(), folder).unwrap();
+
+    fixture.assert_command(&["dotfiles", "reconcile", "--strategy", "b-wins"], true);
+    let after = fixture.assert_command(&["dotfiles", "reconcile"], true);
+
+    assert!(String::from_utf8_lossy(&after.stdout).contains("in sync"));
+    assert!(!paths[1].with_file_name("rc.bak").exists());
+}
