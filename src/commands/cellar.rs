@@ -886,4 +886,25 @@ local = ["git", "neovim", "ripgrep"]
         )
         .unwrap();
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_second_stash_keeps_trimmed_kegs_with_real_rsync() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let caskroom = tmp.path().join("local/Caskroom");
+        let ext = tmp.path().join("ext/Cellar");
+        let ext_cask = tmp.path().join("ext/Caskroom");
+        make_kegs(&local, &[("git", "2.47.0"), ("jq", "1.7")]);
+        std::fs::write(local.join("jq/1.7/jq"), "binary").unwrap();
+
+        stash_to(&local, &caskroom, &ext, &ext_cask, false, &mut run_rsync).unwrap();
+        std::fs::remove_dir_all(local.join("jq")).unwrap();
+        stash_to(&local, &caskroom, &ext, &ext_cask, false, &mut run_rsync).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(ext.join("jq/1.7/jq")).unwrap(),
+            "binary"
+        );
+    }
 }
