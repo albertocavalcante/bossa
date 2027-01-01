@@ -922,6 +922,11 @@ fn rm(_ctx: &Context, collection_name: &str, repo_name: &str, delete: bool) -> R
         .find_collection_mut(collection_name)
         .with_context(|| format!("Collection '{collection_name}' not found"))?;
 
+    let url = collection
+        .repos
+        .iter()
+        .find(|repo| repo.name == repo_name)
+        .map(|repo| repo.url.clone());
     if !collection.remove_repo(repo_name) {
         ui::warn(&format!("Repo '{repo_name}' not found in collection"));
         return Ok(());
@@ -929,22 +934,154 @@ fn rm(_ctx: &Context, collection_name: &str, repo_name: &str, delete: bool) -> R
 
     let root = collection.expanded_path(crate::paths::environment())?;
 
+    // Decided before the config changes, so a refusal leaves everything as it was
+    let checkout = match url {
+        Some(url) if delete => deletable_checkout(&root, repo_name, &url)?,
+        _ => None,
+    };
+
     config.save()?;
     ui::success(&format!(
         "Removed '{repo_name}' from collection '{collection_name}'"
     ));
 
-    if delete {
-        let repo_path = root.join(repo_name);
-
-        if repo_path.exists() {
-            let pb = progress::spinner(&format!("Deleting {}...", repo_path.display()));
-            fs::remove_dir_all(&repo_path)?;
-            progress::finish_success(&pb, "Local clone deleted");
-        }
+    if let Some(repo_path) = checkout {
+        let pb = progress::spinner(&format!("Deleting {}...", repo_path.display()));
+        fs::remove_dir_all(&repo_path)?;
+        progress::finish_success(&pb, "Local clone deleted");
     }
 
     Ok(())
+}
+
+/// The clone that `rm --delete` may remove, `None` if there is none, or an
+/// error if removing it would lose something
+fn deletable_checkout(root: &std::path::Path, name: &str, url: &str) -> Result<Option<PathBuf>> {
+    validate_destination_name(name)?;
+    // The entry spelled exactly so: a case-insensitive disk would also open
+    // another spelling
+    let entries = match fs::read_dir(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries.with_context(|| format!("Cannot read {}", root.display()))?,
+    };
+    let mut found = false;
+    for entry in entries {
+        found |= entry?.file_name() == *name;
+    }
+    if !found {
+        return Ok(None);
+    }
+    let path = root.join(name);
+    let reasons = local_work(&path, url)?;
+    if !reasons.is_empty() {
+        anyhow::bail!(
+            "Not deleting {}: {}. Nothing was changed; remove --delete to only drop it from \
+             the config",
+            path.display(),
+            reasons.join(", ")
+        );
+    }
+    Ok(Some(path))
+}
+
+/// Why deleting the clone at `path` would lose something that `url` cannot give
+/// back. Ignored files are not counted.
+fn local_work(path: &std::path::Path, url: &str) -> Result<Vec<String>> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Ok(vec!["it is not a folder".to_string()]);
+    }
+    if !path.join(".git").exists() {
+        return Ok(vec!["it is not a Git checkout".to_string()]);
+    }
+    let mut reasons = unsaved_work(path)?;
+    let origin = git_output(path, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
+    let plain = |url: &str| {
+        let url = url.trim().trim_end_matches('/');
+        url.strip_suffix(".git").unwrap_or(url).to_string()
+    };
+    if plain(&origin) != plain(url) {
+        reasons.push("its origin is not the configured URL".to_string());
+    }
+
+    // Repositories inside it, which `status` does not report when ignored
+    let mut folders = vec![path.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_name() == ".git" {
+                continue;
+            }
+            let inner = entry.path();
+            match fs::symlink_metadata(inner.join(".git")) {
+                // A submodule keeps its history in the outer repository
+                Ok(git) if git.is_file() => {
+                    if !unsaved_work(&inner)?.is_empty() {
+                        reasons.push(format!("unsaved work in {}", inner.display()));
+                    }
+                }
+                Ok(_) => reasons.push(format!("another repository at {}", inner.display())),
+                Err(_) => {}
+            }
+            folders.push(inner);
+        }
+    }
+    Ok(reasons)
+}
+
+/// Changes, commits and worktrees that exist only in this clone
+fn unsaved_work(path: &std::path::Path) -> Result<Vec<String>> {
+    let mut reasons = Vec::new();
+    if !git_output(path, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        reasons.push("uncommitted changes".to_string());
+    }
+    // `--all` also covers stashes and local tags
+    if !git_output(
+        path,
+        &[
+            "rev-list",
+            "--max-count=1",
+            "--all",
+            "HEAD",
+            "--not",
+            "--remotes",
+        ],
+    )?
+    .is_empty()
+    {
+        reasons.push("commits that no remote has".to_string());
+    }
+    let worktrees = git_output(path, &["worktree", "list", "--porcelain"])?;
+    if worktrees
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count()
+        > 1
+    {
+        reasons.push("linked worktrees".to_string());
+    }
+    Ok(reasons)
+}
+
+fn git_output(path: &std::path::Path, args: &[&str]) -> Result<String> {
+    let output = crate::git::command()
+        .arg("-C")
+        .arg(path)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .with_context(|| format!("Cannot inspect Git checkout {}", path.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "Cannot inspect Git checkout {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 // ============================================================================
@@ -986,8 +1123,15 @@ fn clean(_ctx: &Context, collection_name: &str, skip_confirm: bool, dry_run: boo
         }
 
         let name = entry.file_name().to_string_lossy().to_string();
-        if !collection.repos.iter().any(|repo| repo.name == name) {
-            kept.push(name);
+        let Some(repo) = collection.repos.iter().find(|repo| repo.name == name) else {
+            kept.push(format!("{name}: not listed under this name"));
+            continue;
+        };
+        // A clone that cannot be inspected is kept too
+        let reasons =
+            local_work(&path, &repo.url).unwrap_or_else(|error| vec![format!("{error:#}")]);
+        if !reasons.is_empty() {
+            kept.push(format!("{name}: {}", reasons.join(", ")));
             continue;
         }
         let size = dir_size(&path).unwrap_or(0);
@@ -997,12 +1141,12 @@ fn clean(_ctx: &Context, collection_name: &str, skip_confirm: bool, dry_run: boo
     progress::finish_success(&pb, "Scan complete");
 
     kept.sort();
-    for name in &kept {
-        ui::info(&format!("Keeping {name}: not listed under this name"));
+    for line in &kept {
+        ui::info(&format!("Keeping {line}"));
     }
 
     if cloned_repos.is_empty() {
-        ui::info("No listed repositories are cloned. Nothing to clean.");
+        ui::info("No clone can be deleted without losing something. Nothing to clean.");
         return Ok(());
     }
 
