@@ -131,6 +131,10 @@ fn status() -> Result<()> {
 
     // Collect operations and aggregate stats
     let CollectResult { ops, .. } = collect_symlink_ops(symlinks)?;
+    let inside_source = ops
+        .iter()
+        .filter(|op| matches!(op.state, SymlinkState::InsideSource))
+        .count();
     for op in &ops {
         let stats = package_stats.entry(op.package.clone()).or_default();
         match &op.state {
@@ -192,22 +196,29 @@ fn status() -> Result<()> {
 
     println!();
 
+    if inside_source > 0 {
+        println!(
+            "  {} {inside_source} targets are inside the source tree and left alone",
+            "⚠".yellow()
+        );
+    }
+
     // Summary line
-    if total_unlinked > 0 {
+    if total_unlinked > inside_source {
         println!(
             "  {} linked, {} to sync",
             total_linked.to_string().green(),
-            total_unlinked.to_string().yellow()
+            (total_unlinked - inside_source).to_string().yellow()
         );
         println!();
         println!("  Run {} to sync", "bossa stow sync".cyan());
-    } else if total_linked > 0 {
+    } else if total_linked > 0 && inside_source == 0 {
         println!(
             "  {} All {} symlinks are in place",
             "✓".green(),
             total_linked
         );
-    } else {
+    } else if inside_source == 0 {
         println!(
             "  {} No symlinks configured or source missing",
             "○".bright_black()
@@ -252,7 +263,7 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         ops,
         missing_packages,
         empty_packages,
-    } = collect_symlink_ops(&filtered_config)?;
+    } = collect_selected(symlinks, &filtered_config.packages)?;
 
     // Count what needs to be done
     let to_create: Vec<_> = ops
@@ -310,7 +321,7 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         let has_real_packages =
             filtered_config.packages.len() > missing_packages.len() + empty_packages.len();
 
-        if has_real_packages && !correct.is_empty() {
+        if has_real_packages && !correct.is_empty() && inside_source.is_empty() {
             // Group by package
             let mut by_package: std::collections::BTreeMap<&str, Vec<&SymlinkOp>> =
                 std::collections::BTreeMap::new();
@@ -383,8 +394,9 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
     println!("{} {} symlinks...", mode, to_create.len() + to_fix.len());
     println!();
 
-    // A link made below can be a folder that a later target goes through
-    let sources = source_trees(&filtered_config);
+    // A link made or repointed below can be a folder that a later target goes
+    // through, so each target is checked again right before it is changed
+    let sources = source_trees(symlinks);
     let mut skipped = 0;
 
     // Create missing symlinks
@@ -420,6 +432,11 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         );
 
         if !dry_run {
+            if is_inside_source(&op.target, &sources) {
+                print_inside_source_skip(&op.target);
+                skipped += 1;
+                continue;
+            }
             // Remove existing symlink
             fs::remove_file(&op.target)
                 .with_context(|| format!("Failed to remove: {}", op.target.display()))?;
@@ -446,6 +463,10 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
             );
 
             if !dry_run {
+                if is_inside_source(&op.target, &sources) {
+                    print_inside_source_skip(&op.target);
+                    continue;
+                }
                 // Backup and remove
                 let backup = crate::paths::backup_path(&op.target);
                 fs::rename(&op.target, &backup).with_context(|| {
@@ -637,7 +658,7 @@ fn unlink(packages: &[String], dry_run: bool) -> Result<()> {
         ops,
         missing_packages,
         ..
-    } = collect_symlink_ops(&filtered_config)?;
+    } = collect_selected(symlinks, &filtered_config.packages)?;
 
     // Only unlink the links that name the package's own files: any other link
     // is not ours, even if it ends up at the same file
@@ -655,15 +676,16 @@ fn unlink(packages: &[String], dry_run: bool) -> Result<()> {
         );
     }
 
-    for op in ops
-        .iter()
-        .filter(|op| matches!(op.state, SymlinkState::LinkedViaFolder))
-    {
-        println!(
-            "  {} Keeping {}: it is linked through a linked folder",
-            "!".yellow(),
-            contract_home(&op.target)
-        );
+    for op in &ops {
+        match op.state {
+            SymlinkState::LinkedViaFolder => println!(
+                "  {} Keeping {}: it is linked through a linked folder",
+                "!".yellow(),
+                contract_home(&op.target)
+            ),
+            SymlinkState::InsideSource => print_inside_source_skip(&op.target),
+            _ => {}
+        }
     }
 
     if to_unlink.is_empty() {
@@ -901,13 +923,18 @@ fn print_empty_packages(empty: &[EmptyPackage]) {
 
 /// Collect all symlink operations for the given config
 fn collect_symlink_ops(config: &SymlinksConfig) -> Result<CollectResult> {
+    collect_selected(config, &config.packages)
+}
+
+/// The operations of the `selected` packages among the configured ones
+fn collect_selected(config: &SymlinksConfig, selected: &[String]) -> Result<CollectResult> {
     let source_base = expand_path(&config.source);
     let target_base = expand_path(&config.target);
 
     let mut result = CollectResult::default();
     let sources = source_trees(config);
 
-    for package in &config.packages {
+    for package in selected {
         let package_source = source_base.join(package);
 
         if !package_source.exists() {
@@ -991,12 +1018,21 @@ fn walk_package(
 }
 
 /// The folders that hold the packages' files, with links resolved. A package
-/// folder can itself be a link to somewhere outside the source folder.
+/// folder can itself be a link to somewhere outside the source folder. The
+/// source folder as a whole is left out when it holds the target folder, as
+/// with packages kept directly in the home folder.
 fn source_trees(config: &SymlinksConfig) -> Vec<PathBuf> {
     let base = expand_path(&config.source);
-    std::iter::once(base.clone())
-        .chain(config.packages.iter().map(|package| base.join(package)))
-        .filter_map(|path| path.canonicalize().ok())
+    let target = expand_path(&config.target).canonicalize().ok();
+    let whole = base
+        .canonicalize()
+        .ok()
+        .filter(|base| !target.is_some_and(|target| target.starts_with(base)));
+    config
+        .packages
+        .iter()
+        .filter_map(|package| base.join(package).canonicalize().ok())
+        .chain(whole)
         .collect()
 }
 

@@ -3316,7 +3316,7 @@ fn stow_never_changes_the_source_tree_through_a_linked_folder() {
         let output = fixture.assert_command(args, true);
         let shown = String::from_utf8_lossy(&output.stdout);
         assert!(shown.contains("inside the source"), "{shown}");
-        assert!(!shown.contains("symlinks synced") || shown.contains("0 symlinks synced"));
+        assert!(!shown.contains("up to date"), "{shown}");
         assert_eq!(entry_names(&other), ["init.lua"]);
         assert_eq!(fs::read_to_string(other.join("init.lua")).unwrap(), "OTHER");
     }
@@ -3358,5 +3358,107 @@ fn stow_does_not_write_through_a_folder_link_created_by_the_same_sync() {
     fixture.assert_command(&["stow", "sync"], true);
 
     assert!(root.join("home/.app").is_symlink());
-    assert!(entry_names(&source.join("real")).is_empty());
+    assert_eq!(entry_names(&source.join("real")), [] as [String; 0]);
+}
+
+#[test]
+#[cfg(unix)]
+fn stow_does_not_change_the_source_through_a_link_it_repointed() {
+    for own_rc_is_a_link in [false, true] {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        let source = root.join("source");
+        // `.app` points elsewhere until `first` repoints it into the source
+        for folder in ["source/real", "source/first", "source/second/.app", "old"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(source.join("real"), source.join("first/.app")).unwrap();
+        std::os::unix::fs::symlink(root.join("old"), root.join("home/.app")).unwrap();
+        fs::write(source.join("second/.app/rc"), "SECOND").unwrap();
+        let kept = root.join("kept");
+        fs::write(&kept, "KEPT").unwrap();
+        for folder in [source.join("real"), root.join("old")] {
+            if own_rc_is_a_link {
+                std::os::unix::fs::symlink(&kept, folder.join("rc")).unwrap();
+            } else {
+                fs::write(folder.join("rc"), "KEPT").unwrap();
+            }
+        }
+        fs::write(
+            root.join("config/config.toml"),
+            format!(
+                "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['first','second']\n",
+                source.display(),
+                root.join("home").display()
+            ),
+        )
+        .unwrap();
+
+        fixture.assert_command(&["stow", "sync", "--force"], true);
+
+        let real = source.join("real");
+        assert_eq!(entry_names(&real), ["rc"]);
+        assert_eq!(real.join("rc").is_symlink(), own_rc_is_a_link);
+        if own_rc_is_a_link {
+            assert_eq!(fs::read_link(real.join("rc")).unwrap(), kept);
+        } else {
+            assert_eq!(fs::read_to_string(real.join("rc")).unwrap(), "KEPT");
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn stow_protects_packages_that_were_not_selected() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let source = root.join("source");
+    // Package `b` is a folder kept outside the source folder
+    for folder in ["source/a/.app", "outside/.app"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("outside"), source.join("b")).unwrap();
+    std::os::unix::fs::symlink(source.join("b/.app"), root.join("home/.app")).unwrap();
+    fs::write(source.join("a/.app/rc"), "A").unwrap();
+    fs::write(root.join("outside/.app/rc"), "B").unwrap();
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['a','b']\n",
+            source.display(),
+            root.join("home").display()
+        ),
+    )
+    .unwrap();
+
+    fixture.assert_command(&["stow", "sync", "a", "--force"], true);
+
+    let package = root.join("outside/.app");
+    assert_eq!(entry_names(&package), ["rc"]);
+    assert_eq!(fs::read_to_string(package.join("rc")).unwrap(), "B");
+}
+
+#[test]
+#[cfg(unix)]
+fn stow_links_packages_kept_directly_in_the_target_folder() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path().join("home");
+    fs::create_dir_all(home.join("pkg")).unwrap();
+    fs::write(home.join("pkg/.rc"), "RC").unwrap();
+    fs::write(
+        fixture.root.path().join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{0}'\ntarget='{0}'\npackages=['pkg']\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+
+    fixture.assert_command(&["stow", "sync"], true);
+    assert_eq!(
+        fs::read_link(home.join(".rc")).unwrap(),
+        home.join("pkg/.rc")
+    );
+    fixture.assert_command(&["stow", "unlink"], true);
+    assert!(!home.join(".rc").is_symlink());
 }
