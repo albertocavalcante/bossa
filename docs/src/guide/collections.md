@@ -15,6 +15,14 @@ bossa collections rm <name> <repo>    # Remove repo from collection
 bossa collections clean <name>        # Delete listed clones (preserve config)
 ```
 
+`clean` and `rm --delete` keep a clone, and say why, when deleting it could lose
+something: changed or new files, files marked assume-unchanged or
+skip-worktree, commits (also ones only the reflog reaches), tags or stashes that
+the remote does not have, linked worktrees, another repository inside it, no
+remote with the configured URL, or a remote that cannot be reached to compare.
+Files that Git ignores, such as `.env` files, are deleted with the clone. A
+repository made with `git clone --shared` from a deleted clone stops working.
+
 ## Defining Collections
 
 Collections are defined in `~/.config/bossa/config.toml`:

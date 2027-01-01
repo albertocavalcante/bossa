@@ -2918,34 +2918,261 @@ fn caches_apply_moves_into_an_empty_target_and_refuses_a_used_one() {
     assert!(!target.join(".npm").exists());
 }
 
-#[test]
-fn collections_clean_keeps_checkouts_the_config_does_not_list() {
+/// A remote with one commit, clones of it under `collection/<name>` and a
+/// config listing every one of them
+#[cfg(unix)]
+fn cloned_collection(names: &[&str]) -> (Fixture, std::path::PathBuf) {
     let fixture = Fixture::new();
+    fixture.real_git();
     let root = fixture.root.path();
+    let seed = root.join("seed");
     let collection = root.join("collection");
-    for name in ["listed", "mine"] {
-        fs::create_dir_all(collection.join(name).join(".git")).unwrap();
-        fs::write(collection.join(name).join("work"), "uncommitted").unwrap();
+    fs::create_dir_all(&collection).unwrap();
+    fixture.git(&["init", "-q", "-b", "main", seed.to_str().unwrap()]);
+    fs::write(seed.join(".gitignore"), "ignored/\n").unwrap();
+    fixture.git(&["-C", seed.to_str().unwrap(), "add", ".gitignore"]);
+    commit(&fixture, &seed);
+    let remote = root.join("remote.git");
+    fixture.git(&[
+        "clone",
+        "-q",
+        "--bare",
+        seed.to_str().unwrap(),
+        remote.to_str().unwrap(),
+    ]);
+    let mut config = format!("[collections.fixture]\npath='{}'\n", collection.display());
+    for name in names {
+        let path = collection.join(name);
+        fixture.git(&[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ]);
+        config.push_str(&format!(
+            "[[collections.fixture.repos]]\nname='{name}'\nurl='{}'\n",
+            remote.display()
+        ));
     }
-    fs::write(
-        root.join("config/config.toml"),
-        format!(
-            "[collections.fixture]\npath='{}'\n[[collections.fixture.repos]]\nname='listed'\nurl='unused'\n",
-            collection.display()
-        ),
-    )
-    .unwrap();
+    fs::write(root.join("config/config.toml"), config).unwrap();
+    (fixture, collection)
+}
+
+#[cfg(unix)]
+fn commit(fixture: &Fixture, repo: &std::path::Path) {
+    let repo = repo.to_str().unwrap();
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    let mut args = vec!["-C", repo];
+    args.extend(identity);
+    args.extend(["commit", "-q", "--allow-empty", "-m", "work"]);
+    fixture.git(&args);
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_deletes_only_clones_that_lose_nothing() {
+    let names = [
+        "clean", "dirty", "unpushed", "stashed", "worktree", "moved", "nested",
+    ];
+    let (fixture, collection) = cloned_collection(&names);
+    let at = |name: &str| collection.join(name);
+    let git = |name: &str, args: &[&str]| {
+        let path = at(name);
+        let mut all = vec!["-C", path.to_str().unwrap()];
+        all.extend(args);
+        fixture.git(&all);
+    };
+    fs::write(at("dirty").join("new"), "work").unwrap();
+    commit(&fixture, &at("unpushed"));
+    fs::write(at("stashed").join(".gitignore"), "changed\n").unwrap();
+    git(
+        "stashed",
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "stash",
+            "-q",
+        ],
+    );
+    let other = fixture.root.path().join("linked");
+    git(
+        "worktree",
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            other.to_str().unwrap(),
+        ],
+    );
+    git(
+        "moved",
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/other",
+        ],
+    );
+    fs::create_dir_all(at("nested").join("ignored")).unwrap();
+    git("nested", &["init", "-q", "ignored/inner"]);
+
+    let output = fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(entry_names(&collection), {
+        let mut kept: Vec<String> = names[1..].iter().map(ToString::to_string).collect();
+        kept.sort();
+        kept
+    });
+    for reason in [
+        "uncommitted changes",
+        "commits that the remote does not have",
+        "linked worktrees",
+        "no remote of it has the configured URL",
+        "another repository",
+    ] {
+        assert!(shown.contains(reason), "{reason}: {shown}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_keeps_work_that_status_does_not_show() {
+    let names = ["marked", "reset", "tagged", "bare", "submodule"];
+    let (fixture, collection) = cloned_collection(&names);
+    let git = |name: &str, args: &[&str]| {
+        let path = collection.join(name);
+        let mut all = vec!["-C", path.to_str().unwrap()];
+        all.extend(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        all.extend(["-c", "protocol.file.allow=always"]);
+        all.extend(args);
+        fixture.git(&all);
+    };
+    git("marked", &["update-index", "--skip-worktree", ".gitignore"]);
+    fs::write(collection.join("marked/.gitignore"), "local\n").unwrap();
+    commit(&fixture, &collection.join("reset"));
+    git("reset", &["reset", "-q", "--hard", "HEAD~1"]);
+    git("tagged", &["tag", "-a", "-m", "note", "mine"]);
+    fs::create_dir_all(collection.join("bare/ignored")).unwrap();
+    git("bare", &["init", "-q", "--bare", "ignored/kept.git"]);
+    // A commit in a submodule that is then removed from the working tree
+    let remote = fixture.root.path().join("remote.git");
+    git(
+        "submodule",
+        &["submodule", "add", "-q", remote.to_str().unwrap(), "sub"],
+    );
+    git("submodule", &["commit", "-q", "-m", "add"]);
+    git("submodule", &["push", "-q", "origin", "main"]);
+    commit(&fixture, &collection.join("submodule/sub"));
+    git("submodule", &["submodule", "deinit", "-q", "-f", "sub"]);
+
+    let output = fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let mut kept = names.to_vec();
+    kept.sort_unstable();
+    assert_eq!(entry_names(&collection), kept, "{shown}");
+    for reason in [
+        "told not to check",
+        "only the reflog",
+        "tags that the remote does not have",
+        "another repository",
+        ".git/modules/sub",
+    ] {
+        assert!(shown.contains(reason), "{reason}: {shown}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_deletes_clones_the_remote_can_give_back() {
+    let (fixture, collection) = cloned_collection(&["behind", "renamed"]);
+    let root = fixture.root.path();
+    let remote = root.join("remote.git");
+    let seed = root.join("seed");
+    let seed_git = |args: &[&str]| {
+        let mut all = vec!["-C", seed.to_str().unwrap()];
+        all.extend(args);
+        fixture.git(&all);
+    };
+    // A release tag on a commit that no branch has
+    seed_git(&["checkout", "-q", "-b", "release"]);
+    commit(&fixture, &seed);
+    seed_git(&["tag", "v1"]);
+    seed_git(&["push", "-q", remote.to_str().unwrap(), "v1"]);
+    let renamed = collection.join("renamed");
+    fixture.git(&["-C", renamed.to_str().unwrap(), "fetch", "-q", "--tags"]);
+    fixture.git(&[
+        "-C",
+        renamed.to_str().unwrap(),
+        "remote",
+        "rename",
+        "origin",
+        "up",
+    ]);
+    // The remote moves on after the clone
+    seed_git(&["checkout", "-q", "main"]);
+    commit(&fixture, &seed);
+    seed_git(&["push", "-q", remote.to_str().unwrap(), "main"]);
+
+    fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    assert_eq!(entry_names(&collection), [] as [String; 0]);
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_keeps_clones_it_cannot_compare() {
+    let (fixture, collection) = cloned_collection(&["gone"]);
+    fs::remove_dir_all(fixture.root.path().join("remote.git")).unwrap();
+
+    let output = fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("cannot be reached"), "{shown}");
+    assert_eq!(entry_names(&collection), ["gone"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_rm_delete_refuses_to_lose_work() {
+    let (fixture, collection) = cloned_collection(&["clean", "dirty", "spelled"]);
+    fs::write(collection.join("dirty/new"), "work").unwrap();
+    // Another spelling of a configured name is another folder
+    fs::rename(collection.join("spelled"), collection.join("Spelled")).unwrap();
+    let config = fixture.root.path().join("config/config.toml");
+    let before = fs::read_to_string(&config).unwrap();
+
+    let output = fixture.assert_command(
+        &["collections", "rm", "fixture", "dirty", "--delete"],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("uncommitted changes"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+    assert!(collection.join("dirty/new").exists());
+
+    for name in ["clean", "spelled"] {
+        fixture.assert_command(&["collections", "rm", "fixture", name, "--delete"], true);
+    }
+    assert_eq!(entry_names(&collection), ["Spelled", "dirty"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn collections_clean_keeps_checkouts_the_config_does_not_list() {
+    let (fixture, collection) = cloned_collection(&["listed"]);
+    fs::create_dir_all(collection.join("mine/.git")).unwrap();
 
     let preview = fixture.assert_command(&["collections", "clean", "fixture", "--dry-run"], true);
     assert!(String::from_utf8_lossy(&preview.stdout).contains("Keeping mine"));
     assert!(collection.join("listed").exists());
     fixture.assert_command(&["collections", "clean", "fixture", "--yes"], true);
 
-    assert!(!collection.join("listed").exists());
-    assert_eq!(
-        fs::read_to_string(collection.join("mine/work")).unwrap(),
-        "uncommitted"
-    );
+    assert_eq!(entry_names(&collection), ["mine"]);
 }
 
 #[test]
