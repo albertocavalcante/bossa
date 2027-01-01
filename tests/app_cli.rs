@@ -3058,7 +3058,9 @@ fn reconcile_fixture(contents: [&str; 3]) -> (Fixture, [std::path::PathBuf; 3]) 
     fs::write(
         root.join("config/config.toml"),
         format!(
-            "[dotfiles_reconcile]\nsource_a='{}'\nsource_b='{}'\ntarget='{}'\npackages=['sh']\n",
+            // Every `dotfiles` subcommand also asks for a `[dotfiles]` section
+            "[dotfiles]\nrepo='unused'\npath='{}'\n[dotfiles_reconcile]\nsource_a='{}'\nsource_b='{}'\ntarget='{}'\npackages=['sh']\n",
+            root.join("a").display(),
             root.join("a").display(),
             root.join("b").display(),
             root.join("home").display()
