@@ -265,19 +265,23 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         empty_packages,
     } = collect_selected(symlinks, &filtered_config.packages)?;
 
-    // Count what needs to be done
-    let to_create: Vec<_> = ops
+    // A link made or repointed below can be a folder that a later target goes
+    // through, so each target is checked again right before it is changed
+    let sources = source_trees(symlinks);
+    let planned: Vec<_> = ops
         .iter()
-        .filter(|op| matches!(op.state, SymlinkState::Missing))
+        .map(|op| (op, plan(&op.state, &op.target, &sources, force)))
         .collect();
-    let to_fix: Vec<_> = ops
-        .iter()
-        .filter(|op| matches!(op.state, SymlinkState::Wrong { .. }))
-        .collect();
-    let blocked: Vec<_> = ops
-        .iter()
-        .filter(|op| matches!(op.state, SymlinkState::Blocked))
-        .collect();
+    let select = |wanted: fn(Action) -> bool| -> Vec<&SymlinkOp> {
+        planned
+            .iter()
+            .filter(|(_, action)| wanted(*action))
+            .map(|(op, _)| *op)
+            .collect()
+    };
+    let changes = select(Action::changes);
+    let kept = select(|action| action == Action::Keep);
+    let blocked = select(|action| action == Action::Block);
 
     let inside_source: Vec<_> = ops
         .iter()
@@ -306,7 +310,7 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
     // Show hints for empty source directories
     print_empty_packages(&empty_packages);
 
-    if to_create.is_empty() && to_fix.is_empty() && (blocked.is_empty() || !force) {
+    if changes.is_empty() {
         // Collect correct ops grouped by package
         let correct: Vec<_> = ops
             .iter()
@@ -321,7 +325,7 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         let has_real_packages =
             filtered_config.packages.len() > missing_packages.len() + empty_packages.len();
 
-        if has_real_packages && !correct.is_empty() && inside_source.is_empty() {
+        if has_real_packages && !correct.is_empty() && inside_source.is_empty() && kept.is_empty() {
             // Group by package
             let mut by_package: std::collections::BTreeMap<&str, Vec<&SymlinkOp>> =
                 std::collections::BTreeMap::new();
@@ -370,17 +374,8 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
             }
         }
 
-        // Still show blocked files warning if any
-        if !blocked.is_empty() {
-            println!(
-                "{} {} files blocked (use --force to overwrite)",
-                "⚠".yellow(),
-                blocked.len()
-            );
-            for op in &blocked {
-                println!("  {} {}", "⊘".red(), contract_home(&op.target));
-            }
-        }
+        // Still show what was left alone
+        print_left_alone(&kept, &blocked);
 
         return Ok(());
     }
@@ -391,16 +386,11 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
         "Syncing".green()
     };
 
-    println!("{} {} symlinks...", mode, to_create.len() + to_fix.len());
+    println!("{} {} symlinks...", mode, changes.len());
     println!();
 
-    // A link made or repointed below can be a folder that a later target goes
-    // through, so each target is checked again right before it is changed
-    let sources = source_trees(symlinks);
-    let mut skipped = 0;
-
-    // Create missing symlinks
-    for op in &to_create {
+    let mut synced = 0;
+    for op in &changes {
         println!(
             "  {} {} → {}",
             if dry_run { "○" } else { "+" }.yellow(),
@@ -408,97 +398,18 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
             contract_home(&op.source)
         );
 
-        if !dry_run {
-            if is_inside_source(&op.target, &sources) {
-                print_inside_source_skip(&op.target);
-                skipped += 1;
-                continue;
-            }
-            create_symlink(&op.source, &op.target)?;
-            // Track the symlink in state
+        if !dry_run && apply(op, &sources, force)? {
+            synced += 1;
             if let Some(ref mut s) = state {
-                track_symlink(s, &op.source, &op.target);
-            }
-        }
-    }
-
-    // Fix wrong symlinks
-    for op in &to_fix {
-        println!(
-            "  {} {} → {}",
-            "~".blue(),
-            contract_home(&op.target),
-            contract_home(&op.source)
-        );
-
-        if !dry_run {
-            if is_inside_source(&op.target, &sources) {
-                print_inside_source_skip(&op.target);
-                skipped += 1;
-                continue;
-            }
-            // Remove existing symlink
-            fs::remove_file(&op.target)
-                .with_context(|| format!("Failed to remove: {}", op.target.display()))?;
-            create_symlink(&op.source, &op.target)?;
-            // Track the symlink in state (update with new source)
-            if let Some(ref mut s) = state {
-                // Remove old entry first (if any), then add new
                 s.symlinks.remove(&op.target.to_string_lossy());
                 track_symlink(s, &op.source, &op.target);
             }
         }
     }
 
-    // Handle blocked (only if force)
-    if force && !blocked.is_empty() {
+    if !kept.is_empty() || !blocked.is_empty() {
         println!();
-        println!("{}", "Force overwriting blocked files:".red().bold());
-        for op in &blocked {
-            println!(
-                "  {} {} → {}",
-                "!".red(),
-                contract_home(&op.target),
-                contract_home(&op.source)
-            );
-
-            if !dry_run {
-                if is_inside_source(&op.target, &sources) {
-                    print_inside_source_skip(&op.target);
-                    continue;
-                }
-                // Backup and remove
-                let backup = crate::paths::backup_path(&op.target);
-                fs::rename(&op.target, &backup).with_context(|| {
-                    format!(
-                        "Failed to backup {} to {}",
-                        op.target.display(),
-                        backup.display()
-                    )
-                })?;
-                // Said first: the file has moved even if linking fails
-                println!("    {} backed up to {}", "→".dimmed(), backup.display());
-                create_symlink(&op.source, &op.target)?;
-                // Track the symlink in state
-                if let Some(ref mut s) = state {
-                    track_symlink(s, &op.source, &op.target);
-                }
-            }
-        }
-    } else if !blocked.is_empty() {
-        println!();
-        println!(
-            "{} {} files blocked (use --force to overwrite)",
-            "⚠".yellow(),
-            blocked.len()
-        );
-        for op in &blocked {
-            let rel_target = op
-                .target
-                .strip_prefix(expand_path(&symlinks.target))
-                .unwrap_or(&op.target);
-            println!("  {} {}", "⊘".red(), rel_target.display());
-        }
+        print_left_alone(&kept, &blocked);
     }
 
     // Save state if we made changes
@@ -515,14 +426,155 @@ fn sync(packages: &[String], dry_run: bool, force: bool) -> Result<()> {
             "Dry run complete. Run without --dry-run to apply.".dimmed()
         );
     } else {
-        println!(
-            "{} {} symlinks synced",
-            "✓".green(),
-            to_create.len() + to_fix.len() - skipped
-        );
+        println!("{} {synced} symlinks synced", "✓".green());
     }
 
     Ok(())
+}
+
+/// What sync does about one target
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Nothing,
+    Create,
+    /// Replace a link of ours that no longer leads anywhere
+    Repair,
+    /// Move what is there to a backup, then link (`--force`)
+    BackUp,
+    /// A link that points somewhere else stays without `--force`
+    Keep,
+    /// A file or folder in the way stays without `--force`
+    Block,
+}
+
+impl Action {
+    fn changes(self) -> bool {
+        matches!(self, Action::Create | Action::Repair | Action::BackUp)
+    }
+}
+
+fn plan(state: &SymlinkState, target: &Path, sources: &[PathBuf], force: bool) -> Action {
+    match state {
+        SymlinkState::Missing => Action::Create,
+        SymlinkState::Wrong { .. } if is_leftover(target, sources) => Action::Repair,
+        SymlinkState::Wrong { .. } if force => Action::BackUp,
+        SymlinkState::Wrong { .. } => Action::Keep,
+        SymlinkState::Blocked if force => Action::BackUp,
+        SymlinkState::Blocked => Action::Block,
+        SymlinkState::Correct | SymlinkState::LinkedViaFolder | SymlinkState::InsideSource => {
+            Action::Nothing
+        }
+    }
+}
+
+/// True if the link at `target` leads to nothing inside the source tree, as one
+/// made by an earlier sync does after its file has moved
+fn is_leftover(target: &Path, sources: &[PathBuf]) -> bool {
+    let (Ok(link), Some(parent)) = (fs::read_link(target), target.parent()) else {
+        return false;
+    };
+    let link = parent.join(link);
+    !target.exists()
+        && resolved_entry(&link).is_some_and(|entry| {
+            !entry
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+                && sources.iter().any(|source| entry.starts_with(source))
+        })
+}
+
+/// Bring one target up to date as it is now, which an earlier change in the
+/// same run may have altered. Returns whether anything was changed.
+fn apply(op: &SymlinkOp, sources: &[PathBuf], force: bool) -> Result<bool> {
+    let state = classify(&op.source, &op.target, sources);
+    match plan(&state, &op.target, sources, force) {
+        Action::Create => {}
+        Action::Repair => fs::remove_file(&op.target)
+            .with_context(|| format!("Failed to remove: {}", op.target.display()))?,
+        Action::BackUp => {
+            let backup = crate::paths::backup_path(&op.target);
+            fs::rename(&op.target, &backup).with_context(|| {
+                format!(
+                    "Failed to backup {} to {}",
+                    op.target.display(),
+                    backup.display()
+                )
+            })?;
+            // Said first: the entry has moved even if linking fails
+            println!("    {} backed up to {}", "→".dimmed(), backup.display());
+        }
+        Action::Nothing | Action::Keep | Action::Block => {
+            if matches!(state, SymlinkState::InsideSource) {
+                print_inside_source_skip(&op.target);
+            } else {
+                println!(
+                    "{} Skipping {}: it changed during this sync",
+                    "⚠".yellow(),
+                    contract_home(&op.target)
+                );
+            }
+            return Ok(false);
+        }
+    }
+    create_symlink(&op.source, &op.target)?;
+    Ok(true)
+}
+
+/// Report the targets sync does not touch without `--force`
+fn print_left_alone(kept: &[&SymlinkOp], blocked: &[&SymlinkOp]) {
+    for op in kept {
+        println!(
+            "  {} Keeping {}: it points to {}",
+            "!".yellow(),
+            contract_home(&op.target),
+            contract_home(&fs::read_link(&op.target).unwrap_or_default())
+        );
+    }
+    if !blocked.is_empty() {
+        println!("{} {} files blocked", "⚠".yellow(), blocked.len());
+        for op in blocked {
+            println!("  {} {}", "⊘".red(), contract_home(&op.target));
+        }
+    }
+    if !kept.is_empty() || !blocked.is_empty() {
+        println!("  'bossa stow sync --force' replaces these and keeps a backup of each");
+    }
+}
+
+/// What [`link_all`] did, or would do
+pub(crate) struct Linked {
+    pub changed: usize,
+    pub up_to_date: usize,
+}
+
+/// Link every configured package without `--force`, for `dotfiles sync`
+pub(crate) fn link_all(symlinks: &SymlinksConfig, dry_run: bool) -> Result<Linked> {
+    let CollectResult { ops, .. } = collect_symlink_ops(symlinks)?;
+    let sources = source_trees(symlinks);
+    let mut linked = Linked {
+        changed: 0,
+        up_to_date: 0,
+    };
+    let (mut kept, mut blocked) = (Vec::new(), Vec::new());
+
+    for op in &ops {
+        match plan(&op.state, &op.target, &sources, false) {
+            Action::Keep => kept.push(op),
+            Action::Block => blocked.push(op),
+            action if action.changes() => {
+                if dry_run || apply(op, &sources, false)? {
+                    linked.changed += 1;
+                }
+            }
+            _ if matches!(op.state, SymlinkState::InsideSource) => {
+                print_inside_source_skip(&op.target);
+            }
+            _ => linked.up_to_date += 1,
+        }
+    }
+    print_left_alone(&kept, &blocked);
+
+    Ok(linked)
 }
 
 /// Preview what sync would do

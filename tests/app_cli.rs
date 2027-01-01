@@ -3505,3 +3505,113 @@ fn stow_links_when_the_shared_source_and_target_folder_is_a_link() {
 
     assert!(home.join(".rc").is_symlink());
 }
+
+/// A package with `.mine`, `.rel` and `.moved`, each with a link already at the
+/// target: one to the user's own file, one relative link to the package's file
+/// and one to a place in the source tree that no longer exists.
+#[cfg(unix)]
+fn linked_elsewhere_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let source = root.join("source");
+    let home = root.join("home");
+    fs::create_dir_all(source.join("pkg/.app")).unwrap();
+    for name in [".mine", ".rel", ".moved", ".app/rc"] {
+        fs::write(source.join("pkg").join(name), "REPO").unwrap();
+    }
+    std::os::unix::fs::symlink("rc", source.join("pkg/.app/alias")).unwrap();
+    std::os::unix::fs::symlink(source.join("pkg/.app"), home.join(".app")).unwrap();
+    fs::write(root.join("users-file"), "USER").unwrap();
+    std::os::unix::fs::symlink(root.join("users-file"), home.join(".mine")).unwrap();
+    std::os::unix::fs::symlink("../source/pkg/.rel", home.join(".rel")).unwrap();
+    std::os::unix::fs::symlink(source.join("old/.moved"), home.join(".moved")).unwrap();
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[dotfiles]\nrepo='https://invalid.example/repo'\npath='{0}'\n\
+             [symlinks]\nsource='{0}'\ntarget='{1}'\npackages=['pkg']\n",
+            source.display(),
+            home.display()
+        ),
+    )
+    .unwrap();
+    (fixture, source, home)
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_keeps_links_that_point_somewhere_else() {
+    for command in [&["stow", "sync"][..], &["dotfiles", "sync"][..]] {
+        let (fixture, source, home) = linked_elsewhere_fixture();
+        let mine = fixture.root.path().join("users-file");
+
+        let output = fixture.assert_command(command, true);
+
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(shown.contains("--force"), "{shown}");
+        assert_eq!(fs::read_link(home.join(".mine")).unwrap(), mine);
+        assert_eq!(
+            fs::read_link(home.join(".rel")).unwrap(),
+            std::path::Path::new("../source/pkg/.rel")
+        );
+        // Our own link, left behind when the file moved, is repaired
+        assert_eq!(
+            fs::read_link(home.join(".moved")).unwrap(),
+            source.join("pkg/.moved")
+        );
+        // The tracked link reached through a linked folder is untouched
+        assert_eq!(
+            fs::read_link(source.join("pkg/.app/alias")).unwrap(),
+            std::path::Path::new("rc")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn stow_force_keeps_a_backup_of_a_replaced_link() {
+    let (fixture, source, home) = linked_elsewhere_fixture();
+    let mine = fixture.root.path().join("users-file");
+
+    fixture.assert_command(&["stow", "sync", "--force"], true);
+
+    assert_eq!(fs::read_link(home.join(".mine.bak")).unwrap(), mine);
+    assert_eq!(
+        fs::read_link(home.join(".mine")).unwrap(),
+        source.join("pkg/.mine")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn stow_rechecks_a_target_that_changed_during_the_same_sync() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let source = root.join("source");
+    // `first` repoints `.app` to `outside`, where `rc` is a file, not the link
+    // that was there when the run started
+    for folder in ["source/first", "source/second/.app", "old", "outside"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("outside"), source.join("first/.app")).unwrap();
+    fs::write(source.join("second/.app/rc"), "SECOND").unwrap();
+    std::os::unix::fs::symlink(source.join("gone/rc"), root.join("old/rc")).unwrap();
+    std::os::unix::fs::symlink(root.join("old"), root.join("home/.app")).unwrap();
+    fs::write(root.join("outside/rc"), "KEPT").unwrap();
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['first','second']\n",
+            source.display(),
+            root.join("home").display()
+        ),
+    )
+    .unwrap();
+
+    fixture.assert_command(&["stow", "sync", "--force"], true);
+
+    assert_eq!(
+        fs::read_to_string(root.join("outside/rc.bak")).unwrap(),
+        "KEPT"
+    );
+}
