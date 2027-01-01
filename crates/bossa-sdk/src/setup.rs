@@ -1288,6 +1288,14 @@ mod tests {
             }
             assert!(!report.is_success(), "{mode}");
             assert_eq!(report.outcomes[0].effects, EffectStatus::Unknown, "{mode}");
+            // Each mode must have stopped Git for its own reason
+            let diagnostic = format!("{:?}", report.outcomes[0].diagnostic);
+            let reason = match mode {
+                "timeout" => "exceeded its timeout",
+                "output" => "byte limit",
+                _ => "was cancelled",
+            };
+            assert!(diagnostic.contains(reason), "{mode}: {diagnostic}");
             assert_eq!(
                 fs::read_to_string(destination.join("partial")).unwrap(),
                 "retained"
