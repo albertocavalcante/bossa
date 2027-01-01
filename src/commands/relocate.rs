@@ -202,8 +202,19 @@ fn update_symlink(symlink: &TrackedSymlink, from: &Path, to: &Path, dry_run: boo
         return Ok(());
     }
 
-    // Remove old symlink and create new one
-    if target_path.is_symlink() {
+    // Only a link that still leads where it was recorded is ours to replace
+    let Ok(current) = fs::read_link(&target_path) else {
+        return Ok(());
+    };
+    if current != Path::new(&symlink.source) {
+        println!(
+            "  {} Keeping {}: it points to {}, not to {}",
+            "!".yellow(),
+            target_path.display(),
+            current.display(),
+            symlink.source
+        );
+    } else {
         fs::remove_file(&target_path)?;
         std::os::unix::fs::symlink(&new_source, &target_path)?;
         println!(

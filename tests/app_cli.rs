@@ -3673,3 +3673,40 @@ fn sync_previews_say_what_would_be_replaced_and_change_nothing() {
     assert_eq!(fs::read_to_string(home.join(".file")).unwrap(), "USER");
     assert!(!home.join(".file.bak").exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn relocate_keeps_a_tracked_link_that_was_repointed() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path().join("home");
+    for folder in ["old/pkg", "new/pkg"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+        fs::write(home.join(folder).join(".mine"), "REPO").unwrap();
+        fs::write(home.join(folder).join(".tracked"), "REPO").unwrap();
+    }
+    fs::write(
+        fixture.root.path().join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['pkg']\n",
+            home.join("old").display(),
+            home.display()
+        ),
+    )
+    .unwrap();
+    fixture.assert_command(&["stow", "sync"], true);
+    // The user puts a link of their own where a tracked one was
+    let mine = fixture.root.path().join("users-file");
+    fs::write(&mine, "USER").unwrap();
+    fs::remove_file(home.join(".mine")).unwrap();
+    std::os::unix::fs::symlink(&mine, home.join(".mine")).unwrap();
+
+    let output = fixture.assert_command(&["relocate", "~/old", "~/new", "--yes"], true);
+
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("Keeping"), "{shown}");
+    assert_eq!(fs::read_link(home.join(".mine")).unwrap(), mine);
+    assert_eq!(
+        fs::read_link(home.join(".tracked")).unwrap(),
+        home.join("new/pkg/.tracked")
+    );
+}
