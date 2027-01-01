@@ -682,7 +682,7 @@ fn resolve_keep_set_with(
     let mut keep = BTreeSet::new();
 
     for pkg in local {
-        keep.insert(pkg.clone());
+        keep_keg(&mut keep, pkg);
         let deps = deps_of(pkg).with_context(|| {
             format!(
                 "Failed to resolve dependencies of keep-list entry '{pkg}'. \
@@ -693,12 +693,21 @@ fn resolve_keep_set_with(
         for line in deps.lines() {
             let dep = line.trim();
             if !dep.is_empty() {
-                keep.insert(dep.to_string());
+                keep_keg(&mut keep, dep);
             }
         }
     }
 
     Ok(keep)
+}
+
+/// Keep a formula under its given name and its keg directory name: tap
+/// formulae are reported as `user/tap/formula` but stored as `formula`.
+fn keep_keg(keep: &mut BTreeSet<String>, formula: &str) {
+    keep.insert(formula.to_string());
+    if let Some((_, keg)) = formula.rsplit_once('/') {
+        keep.insert(keg.to_string());
+    }
 }
 
 /// Resolve dependencies for a package to restore from the external cellar.
@@ -722,24 +731,13 @@ fn resolve_deps_for_restore(pkg: &str, external_cellar: &Path) -> Result<Vec<Str
 
 /// Restore a single keg from external cellar to local, then `brew link`.
 fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<()> {
-    let src_keg = external_cellar.join(pkg);
-    if !src_keg.exists() {
-        bail!("Package {pkg} not found in external cellar");
-    }
-
-    let dst_keg = Path::new(LOCAL_CELLAR).join(pkg);
-    if dst_keg.exists() {
+    if !copy_keg_from_external(
+        pkg,
+        external_cellar,
+        Path::new(LOCAL_CELLAR),
+        &mut run_rsync,
+    )? {
         return Ok(());
-    }
-
-    let src = format!("{}/", src_keg.display());
-    let dst = format!("{}/", dst_keg.display());
-
-    std::fs::create_dir_all(&dst_keg)?;
-
-    let status = runner::run("rsync", &["-a", "--progress", &src, &dst])?;
-    if !status.success() {
-        bail!("rsync failed restoring {pkg}");
     }
 
     let link_status = runner::run("brew", &["link", "--overwrite", pkg])?;
@@ -749,6 +747,53 @@ fn restore_single_keg(pkg: &str, external_cellar: &Path) -> Result<()> {
 
     println!("  {} Restored {}", "✓".green(), pkg);
     Ok(())
+}
+
+/// Copy `pkg` into `local_cellar`, returning `false` if it is already there.
+///
+/// The copy goes into a staging directory next to the Cellar and is renamed
+/// into place only when complete, so an interrupted restore never leaves a
+/// partial keg that looks restored.
+fn copy_keg_from_external(
+    pkg: &str,
+    external_cellar: &Path,
+    local_cellar: &Path,
+    rsync: &mut dyn FnMut(&[String]) -> Result<()>,
+) -> Result<bool> {
+    let src_keg = external_cellar.join(pkg);
+    if !src_keg.exists() {
+        bail!("Package {pkg} not found in external cellar");
+    }
+
+    let dst_keg = local_cellar.join(pkg);
+    if dst_keg.exists() {
+        return Ok(false);
+    }
+
+    let staging = local_cellar
+        .parent()
+        .context("Local Cellar has no parent directory")?
+        .join(format!(".bossa-restore-{pkg}"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::create_dir_all(&staging)?;
+
+    let args = [
+        "-a".to_string(),
+        "--progress".to_string(),
+        format!("{}/", src_keg.display()),
+        format!("{}/", staging.display()),
+    ];
+    if let Err(e) = rsync(&args) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e.context(format!("Failed to restore {pkg}")));
+    }
+
+    std::fs::create_dir_all(local_cellar)?;
+    std::fs::rename(&staging, &dst_keg)
+        .with_context(|| format!("Failed to move restored {pkg} into place"))?;
+    Ok(true)
 }
 
 // ============================================================================
@@ -1343,5 +1388,56 @@ local = ["git", "neovim", "ripgrep"]
         assert!(msg.contains("[cellar] local"), "{msg}");
         assert!(msg.contains("remove"), "{msg}");
         assert!(msg.contains("No such keg"), "underlying error kept: {msg}");
+    }
+
+    #[test]
+    fn test_keep_set_includes_keg_name_of_tap_formulae() {
+        let keep = resolve_keep_set_with(&["hashicorp/tap/terraform".to_string()], |_| {
+            Ok("user/tap/libfoo\n".to_string())
+        })
+        .unwrap();
+        assert!(keep.contains("terraform"), "{keep:?}");
+        assert!(keep.contains("libfoo"), "{keep:?}");
+    }
+
+    #[test]
+    fn test_interrupted_restore_is_not_treated_as_restored() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        std::fs::create_dir_all(&local).unwrap();
+        make_kegs(&ext, &[("jq", "1.7")]);
+        std::fs::write(ext.join("jq/1.7/jq"), "binary").unwrap();
+
+        // rsync copies part of the keg and then fails.
+        copy_keg_from_external("jq", &ext, &local, &mut |args| {
+            std::fs::create_dir_all(Path::new(args.last().unwrap()).join("1.7"))?;
+            bail!("interrupted")
+        })
+        .unwrap_err();
+        assert!(!local.join("jq").exists());
+        assert!(list_kegs(&local).is_empty());
+
+        assert!(copy_keg_from_external("jq", &ext, &local, &mut run_rsync).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(local.join("jq/1.7/jq")).unwrap(),
+            "binary"
+        );
+    }
+
+    #[test]
+    fn test_restore_discards_staging_left_by_a_killed_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = tmp.path().join("local/Cellar");
+        let ext = tmp.path().join("ext/Cellar");
+        std::fs::create_dir_all(&local).unwrap();
+        make_kegs(&ext, &[("jq", "1.7")]);
+        let stale = tmp.path().join("local/.bossa-restore-jq/0.9");
+        std::fs::create_dir_all(&stale).unwrap();
+
+        copy_keg_from_external("jq", &ext, &local, &mut run_rsync).unwrap();
+
+        assert_eq!(list_kegs(&local.join("jq")), vec!["1.7"]);
+        assert!(!tmp.path().join("local/.bossa-restore-jq").exists());
     }
 }
