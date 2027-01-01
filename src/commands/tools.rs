@@ -1075,6 +1075,15 @@ fn uninstall(ctx: &Context, name: &str, dry_run: bool, yes: bool) -> Result<()> 
     let package_removal = (tool.source == "npm")
         .then(|| npm_removal(tool))
         .transpose()?;
+    // A file the package manager does not claim means the removal is not done
+    let leftover = matches!(package_removal, Some(NpmRemoval::Gone(_))) && binary_path.exists();
+    if leftover && tool.url.starts_with("pnpm:") {
+        bail!(
+            "pnpm does not list the package, but {} is still there. Keeping '{name}' in state; \
+             remove it with the pnpm that installed it.",
+            binary_path.display()
+        );
+    }
 
     // Show what would be removed
     if !ctx.quiet {
@@ -1157,7 +1166,13 @@ fn uninstall(ctx: &Context, name: &str, dry_run: bool, yes: bool) -> Result<()> 
     // Save config
     crate::config::save_tools_config(crate::paths::environment(), &config)?;
 
-    if !ctx.quiet {
+    if leftover {
+        // An old record can point at another program, so the file stays
+        ui::warn(&format!(
+            "Forgot '{name}', but left {} in place: check whether you still need it",
+            binary_path.display()
+        ));
+    } else if !ctx.quiet {
         ui::success(&format!("Tool '{name}' uninstalled successfully!"));
     }
 

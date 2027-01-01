@@ -2736,6 +2736,7 @@ fn npm_tool_already_removed_only_drops_the_record() {
     let root = fixture.root.path();
     fixture.assert_command(&["tools", "apply", "mytool"], true);
     fs::remove_file(root.join("pnpm-packages")).unwrap();
+    fs::remove_file(root.join("pnpm/bin/mytool")).unwrap();
 
     fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
 
@@ -2756,4 +2757,43 @@ fn failed_npm_tool_removal_keeps_the_record_and_says_why() {
 
     assert!(String::from_utf8_lossy(&output.stderr).contains("refused by pnpm"));
     assert!(recorded_tools(&fixture).contains("mytool"));
+}
+
+#[test]
+#[cfg(unix)]
+fn pnpm_tool_not_listed_but_still_present_keeps_the_record() {
+    let fixture = npm_tool_fixture(&["pnpm"], "mytool-pkg");
+    let root = fixture.root.path();
+    fixture.assert_command(&["tools", "apply", "mytool"], true);
+    // As after a pnpm upgrade: the program stays but is no longer listed.
+    fs::remove_file(root.join("pnpm-packages")).unwrap();
+
+    for dry_run in [&["--dry-run"][..], &[]] {
+        let mut args = vec!["tools", "uninstall", "mytool", "--yes"];
+        args.extend(dry_run);
+        fixture.assert_command(&args, false);
+    }
+
+    assert!(root.join("pnpm/bin/mytool").exists());
+    assert!(recorded_tools(&fixture).contains("mytool"));
+}
+
+#[test]
+#[cfg(unix)]
+fn old_npm_record_without_an_owner_leaves_the_file_and_says_so() {
+    let fixture = npm_tool_fixture(&["pnpm", "npm"], "mytool-pkg");
+    let root = fixture.root.path();
+    write_legacy_record(&fixture, &root.join("bin/mytool"));
+
+    let output = fixture.assert_command(&["tools", "uninstall", "mytool", "--yes"], true);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(text.contains("left"), "{text}");
+    assert!(!text.contains("uninstalled successfully"), "{text}");
+    assert!(root.join("bin/mytool").exists());
+    assert!(!recorded_tools(&fixture).contains("mytool"));
 }
