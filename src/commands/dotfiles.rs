@@ -469,7 +469,7 @@ fn sync(
         if path.exists() {
             if args.dry_run {
                 if let Some(ref symlinks) = full_config.symlinks {
-                    let missing = count_missing_symlinks(&path, symlinks);
+                    let missing = crate::commands::stow::link_all(symlinks, true)?.changed;
                     if missing > 0 {
                         println!(
                             "  {} create/update {} symlink(s)",
@@ -477,7 +477,7 @@ fn sync(
                             missing
                         );
                     } else if !ctx.quiet {
-                        ui::dim("All symlinks up to date");
+                        ui::dim("No symlinks to create");
                     }
                 } else if !ctx.quiet {
                     ui::dim("No [symlinks] config");
@@ -799,101 +799,20 @@ fn run_stow_sync(config: &BossaConfig, ctx: &AppContext) -> Result<()> {
         return Ok(());
     }
 
-    let source_base = shellexpand::tilde(&symlinks.source).to_string();
-    let target_base = shellexpand::tilde(&symlinks.target).to_string();
-
-    let mut created = 0usize;
-    let mut existed = 0usize;
-
-    for package in &symlinks.packages {
-        let package_source = std::path::Path::new(&source_base).join(package);
-        if package_source.exists() {
-            let (c, e) = create_symlinks_recursive(
-                &package_source,
-                &package_source,
-                Path::new(&target_base),
-                &symlinks.ignore,
-            )?;
-            created += c;
-            existed += e;
-        }
-    }
+    let linked = crate::commands::stow::link_all(symlinks, false)?;
 
     if !ctx.quiet {
-        if created > 0 {
+        if linked.changed > 0 {
             ui::success(&format!(
-                "Created {created} new symlink(s), {existed} already existed",
+                "Created {} new symlink(s), {} already existed",
+                linked.changed, linked.up_to_date
             ));
         } else {
-            ui::dim(&format!("All {existed} symlinks up to date"));
+            ui::dim(&format!("{} symlinks up to date", linked.up_to_date));
         }
     }
 
     Ok(())
-}
-
-fn create_symlinks_recursive(
-    base: &Path,
-    current: &Path,
-    target_base: &Path,
-    ignore: &[String],
-) -> Result<(usize, usize)> {
-    let mut created = 0usize;
-    let mut existed = 0usize;
-
-    if !current.is_dir() {
-        return Ok((0, 0));
-    }
-
-    for entry in std::fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_name = entry.file_name().to_string_lossy().to_string();
-
-        if ignore.iter().any(|p| file_name == *p || path.ends_with(p)) {
-            continue;
-        }
-
-        let relative = path.strip_prefix(base)?;
-        let target = target_base.join(relative);
-
-        if path.is_file() || (path.is_symlink() && !path.is_dir()) {
-            if target.is_symlink() {
-                // Check if it points to the right place
-                if let Ok(link_target) = std::fs::read_link(&target)
-                    && link_target == path
-                {
-                    existed += 1;
-                    continue;
-                }
-                // Remove wrong symlink
-                std::fs::remove_file(&target)?;
-            }
-
-            if !target.exists() {
-                // Ensure parent directory exists
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::os::unix::fs::symlink(&path, &target).with_context(|| {
-                    format!(
-                        "Failed to create symlink: {} → {}",
-                        target.display(),
-                        path.display()
-                    )
-                })?;
-                created += 1;
-            } else {
-                existed += 1;
-            }
-        } else if path.is_dir() {
-            let (c, e) = create_symlinks_recursive(base, &path, target_base, ignore)?;
-            created += c;
-            existed += e;
-        }
-    }
-
-    Ok((created, existed))
 }
 
 fn count_symlinks_in_dir(dir: &Path, target_base: &Path) -> usize {
@@ -911,64 +830,6 @@ fn count_symlinks_in_dir(dir: &Path, target_base: &Path) -> usize {
                 }
             } else if path.is_dir() {
                 count += count_symlinks_in_dir(&path, target_base);
-            }
-        }
-    }
-    count
-}
-
-fn count_missing_symlinks(dotfiles_path: &Path, symlinks: &crate::schema::SymlinksConfig) -> usize {
-    let source_base = shellexpand::tilde(&symlinks.source).to_string();
-    let target_base = shellexpand::tilde(&symlinks.target).to_string();
-    let mut missing = 0;
-
-    // Only count if source actually matches the dotfiles path
-    let source_path = Path::new(&source_base);
-    if !source_path.exists() && dotfiles_path.exists() {
-        // Source doesn't exist yet — all symlinks would be new
-        return symlinks.packages.len();
-    }
-
-    for package in &symlinks.packages {
-        let pkg_dir = Path::new(&source_base).join(package);
-        if pkg_dir.exists() {
-            missing += count_missing_in_dir(
-                &pkg_dir,
-                &pkg_dir,
-                Path::new(&target_base),
-                &symlinks.ignore,
-            );
-        }
-    }
-
-    missing
-}
-
-fn count_missing_in_dir(
-    base: &Path,
-    current: &Path,
-    target_base: &Path,
-    ignore: &[String],
-) -> usize {
-    let mut count = 0;
-    if let Ok(entries) = std::fs::read_dir(current) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-
-            if ignore.iter().any(|p| file_name == *p || path.ends_with(p)) {
-                continue;
-            }
-
-            if let Ok(relative) = path.strip_prefix(base) {
-                let target = target_base.join(relative);
-                if path.is_file() || (path.is_symlink() && !path.is_dir()) {
-                    if !target.is_symlink() {
-                        count += 1;
-                    }
-                } else if path.is_dir() {
-                    count += count_missing_in_dir(base, &path, target_base, ignore);
-                }
             }
         }
     }
