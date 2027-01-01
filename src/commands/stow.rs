@@ -481,7 +481,14 @@ fn is_leftover(target: &Path, sources: &[PathBuf]) -> bool {
         return false;
     };
     let link = parent.join(link);
-    !target.exists()
+    // A folder on the way that is a link leading nowhere for now, such as one to
+    // an unmounted volume, says nothing about what is behind it
+    let unreachable = link
+        .ancestors()
+        .skip(1)
+        .any(|folder| folder.is_symlink() && !folder.exists());
+    !unreachable
+        && !target.exists()
         && resolved_entry(&link).is_some_and(|entry| {
             // A link there that leads nowhere for now is still something
             entry.symlink_metadata().is_err()
@@ -518,7 +525,7 @@ fn apply(op: &SymlinkOp, sources: &[PathBuf], force: bool) -> Result<bool> {
         Action::Nothing | Action::Keep | Action::Block => {
             if matches!(state, SymlinkState::InsideSource) {
                 print_inside_source_skip(&op.target);
-            } else {
+            } else if !matches!(state, SymlinkState::Correct | SymlinkState::LinkedViaFolder) {
                 println!(
                     "{} Not linking {}: something else is there after an earlier step",
                     "⚠".yellow(),

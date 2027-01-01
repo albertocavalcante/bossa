@@ -3631,9 +3631,17 @@ fn sync_keeps_links_to_tracked_links_that_lead_nowhere_for_now() {
         }
         std::os::unix::fs::symlink(source.join("other/.kept"), home.join(".kept")).unwrap();
         std::os::unix::fs::symlink("../source/pkg/.own", home.join(".own")).unwrap();
+        // A link through a tracked folder link that leads nowhere for now
+        std::os::unix::fs::symlink(&absent, source.join("private")).unwrap();
+        fs::write(source.join("pkg/.behind"), "REPO").unwrap();
+        std::os::unix::fs::symlink(source.join("private/.behind"), home.join(".behind")).unwrap();
 
         fixture.assert_command(command, true);
 
+        assert_eq!(
+            fs::read_link(home.join(".behind")).unwrap(),
+            source.join("private/.behind")
+        );
         assert_eq!(
             fs::read_link(home.join(".kept")).unwrap(),
             source.join("other/.kept")
