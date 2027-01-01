@@ -198,7 +198,7 @@ fn status() -> Result<()> {
 
     if inside_source > 0 {
         println!(
-            "  {} {inside_source} targets are inside the source tree and left alone",
+            "  {} Left alone, inside the source tree: {inside_source}",
             "⚠".yellow()
         );
     }
@@ -1023,7 +1023,8 @@ fn walk_package(
 /// with packages kept directly in the home folder.
 fn source_trees(config: &SymlinksConfig) -> Vec<PathBuf> {
     let base = expand_path(&config.source);
-    let target = expand_path(&config.target).canonicalize().ok();
+    // The target folder may not exist yet, so resolve it like a target
+    let target = resolved_entry(&expand_path(&config.target));
     let whole = base
         .canonicalize()
         .ok()

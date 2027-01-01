@@ -3321,6 +3321,13 @@ fn stow_never_changes_the_source_tree_through_a_linked_folder() {
         assert_eq!(fs::read_to_string(other.join("init.lua")).unwrap(), "OTHER");
     }
 
+    let output = fixture.assert_command(&["stow", "status"], true);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("inside the source tree: 2"), "{shown}");
+    let output = fixture.assert_command(&["stow", "unlink"], true);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("inside the source tree"), "{shown}");
+
     // A link kept in the source tree is not replaced or removed either
     let elsewhere = fixture.root.path().join("elsewhere");
     std::os::unix::fs::symlink(&elsewhere, other.join("init.vim")).unwrap();
@@ -3461,4 +3468,17 @@ fn stow_links_packages_kept_directly_in_the_target_folder() {
     );
     fixture.assert_command(&["stow", "unlink"], true);
     assert!(!home.join(".rc").is_symlink());
+
+    // A target folder that sync has yet to create
+    fs::write(
+        fixture.root.path().join("config/config.toml"),
+        format!(
+            "[symlinks]\nsource='{}'\ntarget='{}'\npackages=['pkg']\n",
+            home.display(),
+            home.join("new").display()
+        ),
+    )
+    .unwrap();
+    fixture.assert_command(&["stow", "sync"], true);
+    assert!(home.join("new/.rc").is_symlink());
 }
