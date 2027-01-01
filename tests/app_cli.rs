@@ -3037,10 +3037,7 @@ fn relocate_backs_up_a_file_once_before_any_change() {
         .into_iter()
         .find(|name| root.join(name).exists())
         .unwrap();
-    assert_eq!(
-        fs::read_to_string(root.join(backup)).unwrap(),
-        original
-    );
+    assert_eq!(fs::read_to_string(root.join(backup)).unwrap(), original);
     assert_eq!(
         fs::read_to_string(&shell).unwrap(),
         original.replace("/old/", "/new/")
